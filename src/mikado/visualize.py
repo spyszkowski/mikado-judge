@@ -71,11 +71,11 @@ def draw_judgment(
 
     # Build lookup sets
     target_before = result.target_stick
-    moved_before_sticks = {mv.before for mv in result.moved_sticks}
+    moved_before_ids = {id(mv.before) for mv in result.moved_sticks}   # Stick is not hashable
 
     for mv in result.all_movements:
         is_target = mv.before is target_before
-        is_moved = mv.before in moved_before_sticks
+        is_moved = id(mv.before) in moved_before_ids
 
         colour = _COLOUR_TARGET if is_target else (_COLOUR_MOVED if is_moved else _COLOUR_OK)
 

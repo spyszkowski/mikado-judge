@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from mikado.detect import Stick
@@ -30,33 +30,43 @@ class JudgmentResult:
     """Result of judging a single player turn."""
 
     fault: bool
-    target_stick: Stick | None            # The stick the player was removing
+    target_stick: Stick | None            # The stick the player was taking (None if unknown)
     moved_sticks: list[StickMovement]     # Non-target sticks that moved
     all_movements: list[StickMovement]    # Movements for ALL matched sticks
     removed_sticks: list[Stick]           # Sticks in before but not matched in after
     new_sticks: list[Stick]               # Sticks in after but not in before
+    ambiguous_target: bool = False        # Two or more sticks disappeared: target unknown
 
 
 class Judge:
     """Determines whether a fault occurred during a player's turn.
 
-    A "fault" occurs when any stick OTHER than the target stick moves
-    beyond the configured thresholds.
+    A "fault" occurs when any stick OTHER than the target stick moves beyond
+    the configured thresholds. The target is the stick that was taken:
 
-    The target stick is identified as the matched stick with the largest
-    total movement, or (if nothing is matched) the first unmatched before-stick.
+    - exactly one stick disappeared: that stick; any matched stick that moved is a fault;
+    - none disappeared: the matched stick that moved most (the player is still
+      working on it); two or more moved sticks are a fault;
+    - two or more disappeared: no target (``ambiguous_target``), because that is far
+      more often a missed detection than a rule break; any matched stick that
+      moved is a fault, the missing sticks alone are not.
+
+    Interim: movement is judged by comparing the boxes of two refined
+    observations (centroid shift and angle change in pixels / degrees).
 
     Args:
         centroid_displacement_px: Movement threshold in pixels.
         angle_change_deg: Rotation threshold in degrees.
-        iou_threshold: Minimum IoU between before/after OBB (below this → moved).
+        iou_threshold: Minimum IoU between before/after OBB (below this -> moved);
+            ``None`` switches the IoU test off (the default: for a long thin box IoU
+            reacts to shifts far below what a box can measure).
     """
 
     def __init__(
         self,
         centroid_displacement_px: float = 8.0,
         angle_change_deg: float = 1.5,
-        iou_threshold: float = 0.85,
+        iou_threshold: float | None = None,
     ) -> None:
         self.centroid_displacement_px = centroid_displacement_px
         self.angle_change_deg = angle_change_deg
@@ -69,7 +79,7 @@ class Judge:
         return cls(
             centroid_displacement_px=mv.get("centroid_displacement_px", 8.0),
             angle_change_deg=mv.get("angle_change_deg", 1.5),
-            iou_threshold=mv.get("iou_threshold", 0.85),
+            iou_threshold=mv.get("iou_threshold"),
         )
 
     def judge(self, match_result: MatchResult) -> JudgmentResult:
@@ -85,43 +95,39 @@ class Judge:
             self._compute_movement(before, after)
             for before, after in match_result.matched_pairs
         ]
+        movers = [mv for mv in all_movements if mv.moved]
+        removed = match_result.unmatched_before
 
-        # Identify the target stick: the matched stick with the largest
-        # composite movement score. If none matched, it's the first removed stick.
         target_stick: Stick | None = None
-        target_movement: StickMovement | None = None
-
-        if all_movements:
-            target_movement = max(
-                all_movements,
-                key=lambda mv: mv.centroid_displacement_px + mv.angle_change_deg,
-            )
-            target_stick = target_movement.before
-        elif match_result.unmatched_before:
-            target_stick = match_result.unmatched_before[0]
-
-        # Collect movements for non-target sticks that exceeded thresholds
-        moved_sticks: list[StickMovement] = []
-        for mv in all_movements:
-            if mv.before is target_stick:
-                continue
-            if mv.moved:
-                moved_sticks.append(mv)
+        ambiguous = False
+        if len(removed) == 1:
+            target_stick = removed[0]
+            moved_sticks = movers
+        elif not removed:
+            if movers:
+                target = max(movers, key=_movement_score)
+                target_stick = target.before
+            moved_sticks = [mv for mv in movers if mv.before is not target_stick]
+        else:
+            ambiguous = True
+            moved_sticks = movers
 
         fault = len(moved_sticks) > 0
-
         if fault:
             logger.info("FAULT: %d non-target stick(s) moved", len(moved_sticks))
         else:
             logger.info("OK: No non-target sticks moved")
+        if ambiguous:
+            logger.info("%d sticks disappeared: target is ambiguous", len(removed))
 
         return JudgmentResult(
             fault=fault,
             target_stick=target_stick,
             moved_sticks=moved_sticks,
             all_movements=all_movements,
-            removed_sticks=match_result.unmatched_before,
+            removed_sticks=removed,
             new_sticks=match_result.unmatched_after,
+            ambiguous_target=ambiguous,
         )
 
     def _compute_movement(self, before: Stick, after: Stick) -> StickMovement:
@@ -133,7 +139,7 @@ class Judge:
         moved = (
             displacement > self.centroid_displacement_px
             or adiff > self.angle_change_deg
-            or iou < self.iou_threshold
+            or (self.iou_threshold is not None and iou < self.iou_threshold)
         )
 
         return StickMovement(
@@ -144,3 +150,8 @@ class Judge:
             iou=iou,
             moved=moved,
         )
+
+
+def _movement_score(mv: StickMovement) -> float:
+    """Ranks moved sticks to pick the one the player is working on."""
+    return mv.centroid_displacement_px + mv.angle_change_deg

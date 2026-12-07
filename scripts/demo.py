@@ -1,5 +1,8 @@
 """Interactive demo of the full Mikado Judge pipeline.
 
+Both frames go through the stick observer (detect -> refine -> colour), then
+alignment, matching and the judge (``mikado.pipeline.judge_turn``).
+
 Mode 1 (image pair): Load before/after images, run the judge, show result.
 Mode 2 (live camera): Press 'b' to capture before, 'a' for after, auto-judge.
 Press 'q' to quit.
@@ -7,6 +10,10 @@ Press 'q' to quit.
 Usage:
     # Image pair mode
     python scripts/demo.py --model weights/best.pt --before before.jpg --after after.jpg
+
+    # Image pair mode without a window, visualisation saved to a file
+    python scripts/demo.py --model weights/best.pt --before before.jpg --after after.jpg \\
+        --output result.png --no-show
 
     # Live camera mode
     python scripts/demo.py --model weights/best.pt --camera 0
@@ -17,17 +24,16 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from pathlib import Path
 
 import cv2
 import numpy as np
 import yaml
 
 from mikado.align import FrameAligner
-from mikado.detect import Detector
 from mikado.judge import Judge
+from mikado.pipeline import StickObserver, build_observer, judge_turn
 from mikado.track import StickMatcher
-from mikado.visualize import draw_judgment, draw_sticks
+from mikado.visualize import draw_judgment
 
 logger = logging.getLogger(__name__)
 
@@ -37,45 +43,31 @@ def _load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def _load_class_names(classes_yaml: str) -> dict[int, str]:
-    with open(classes_yaml) as f:
-        data = yaml.safe_load(f)
-    names: dict[int, str] = data.get("names", {})
-    return {int(k): v for k, v in names.items()}
-
-
 def run_pipeline(
     before_frame: np.ndarray,
     after_frame: np.ndarray,
-    detector: Detector,
+    observer: StickObserver,
     aligner: FrameAligner,
     matcher: StickMatcher,
     judge: Judge,
 ) -> tuple[bool, np.ndarray]:
-    """Run the full detection + alignment + judgment pipeline.
-
-    Returns (fault, visualisation_image).
-    """
-    alignment = aligner.align(before_frame, after_frame)
-    if not alignment.success:
-        logger.warning("Alignment failed or unreliable (inliers=%d)", alignment.n_inliers)
-
-    after_aligned = alignment.aligned_frame
-
-    before_sticks = detector.detect(before_frame)
-    after_sticks = detector.detect(after_aligned)
-    logger.info("Detected: %d before, %d after", len(before_sticks), len(after_sticks))
-
-    match_result = matcher.match(before_sticks, after_sticks)
-    judgment = judge.judge(match_result)
-
-    vis = draw_judgment(before_frame, after_aligned, judgment)
-    return judgment.fault, vis
+    """Judge one turn and draw it. Returns (fault, visualisation_image)."""
+    turn = judge_turn(before_frame, after_frame, observer, aligner, matcher, judge)
+    result = turn.result
+    target = result.target_stick
+    print(f"Sticks: {len(turn.before.sticks)} before, {len(turn.after.sticks)} after; "
+          f"removed {len(result.removed_sticks)}, moved {len(result.moved_sticks)}")
+    if result.ambiguous_target:
+        print("Target: ambiguous (two or more sticks disappeared)")
+    elif target is not None:
+        print(f"Target: {target.class_name} stick")
+    vis = draw_judgment(before_frame, turn.alignment.aligned_frame, result)
+    return result.fault, vis
 
 
 def demo_image_pair(args: argparse.Namespace, config: dict) -> None:
     """Run demo on a before/after image pair."""
-    detector = Detector.from_config(args.model, config)
+    observer = build_observer(args.model, args.config)
     aligner = FrameAligner.from_config(config)
     matcher = StickMatcher.from_config(config)
     judge = Judge.from_config(config)
@@ -87,7 +79,7 @@ def demo_image_pair(args: argparse.Namespace, config: dict) -> None:
         logger.error("Cannot load images: %s / %s", args.before, args.after)
         sys.exit(1)
 
-    fault, vis = run_pipeline(before_frame, after_frame, detector, aligner, matcher, judge)
+    fault, vis = run_pipeline(before_frame, after_frame, observer, aligner, matcher, judge)
 
     verdict = "FAULT" if fault else "OK"
     print(f"\nVerdict: {verdict}")
@@ -96,6 +88,8 @@ def demo_image_pair(args: argparse.Namespace, config: dict) -> None:
         cv2.imwrite(args.output, vis)
         print(f"Saved visualisation → {args.output}")
 
+    if args.no_show:
+        return
     cv2.imshow("Mikado Judge — " + verdict, vis)
     print("Press any key to close...")
     cv2.waitKey(0)
@@ -104,7 +98,7 @@ def demo_image_pair(args: argparse.Namespace, config: dict) -> None:
 
 def demo_live_camera(args: argparse.Namespace, config: dict) -> None:
     """Run interactive demo with live camera feed."""
-    detector = Detector.from_config(args.model, config)
+    observer = build_observer(args.model, args.config)
     aligner = FrameAligner.from_config(config)
     matcher = StickMatcher.from_config(config)
     judge = Judge.from_config(config)
@@ -155,7 +149,7 @@ def demo_live_camera(args: argparse.Namespace, config: dict) -> None:
             after_frame = frame.copy()
             print("Running judgment...")
             fault, result_vis = run_pipeline(
-                before_frame, after_frame, detector, aligner, matcher, judge
+                before_frame, after_frame, observer, aligner, matcher, judge
             )
             verdict = "FAULT" if fault else "OK"
             print(f"Verdict: {verdict}\n")
@@ -172,12 +166,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive Mikado Judge demo")
     parser.add_argument("--model", required=True, help="Path to YOLO .pt weights file")
     parser.add_argument("--config", default="configs/judge.yaml")
-    parser.add_argument("--classes", default="configs/classes.yaml")
 
     # Image pair mode
     parser.add_argument("--before", help="Before-frame image path")
     parser.add_argument("--after", help="After-frame image path")
     parser.add_argument("--output", default=None, help="Save visualisation to this path")
+    parser.add_argument("--no-show", action="store_true", help="Do not open a window (image pair mode)")
 
     # Live camera mode
     parser.add_argument("--camera", type=int, default=None, help="Camera device index")

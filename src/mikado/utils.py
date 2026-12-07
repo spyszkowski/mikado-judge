@@ -55,13 +55,34 @@ def obb_centroid(corners: Corners) -> tuple[float, float]:
     return float(c[0]), float(c[1])
 
 
-def obb_angle(corners: Corners) -> float:
-    """Estimate the dominant axis angle of an OBB from its corner points.
+def obb_to_line(corners: Corners) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return the centre line of an OBB: its two end points and its width.
 
-    Uses the edge from corner 0 to corner 1 (the long axis after standard
-    ordering). Returns angle in degrees in [0, 180).
+    The end points are the mid points of the two short sides, the width is the
+    mean length of the short sides. The result does not depend on where the
+    corner sequence starts (label files, Ultralytics and ``obb_to_corners`` all
+    use different starting corners), only on the corners being in polygon order.
+
+    Returns:
+        ``(p1, p2, width)`` with ``p1``/``p2`` float64 arrays of shape (2,).
     """
-    edge = corners[1] - corners[0]
+    c = np.asarray(corners, dtype=np.float64).reshape(4, 2)
+    side01 = float(np.linalg.norm(c[1] - c[0])) + float(np.linalg.norm(c[3] - c[2]))
+    side12 = float(np.linalg.norm(c[2] - c[1])) + float(np.linalg.norm(c[0] - c[3]))
+    if side01 <= side12:  # 0-1 and 2-3 are the short sides
+        return (c[0] + c[1]) / 2.0, (c[2] + c[3]) / 2.0, side01 / 2.0
+    return (c[1] + c[2]) / 2.0, (c[3] + c[0]) / 2.0, side12 / 2.0
+
+
+def obb_angle(corners: Corners) -> float:
+    """Angle of the long axis of an OBB, in degrees in [0, 180).
+
+    Uses the longer side so the result does not depend on the corner order
+    (label files and Ultralytics >= 8.4 start with a short side, some 8.3
+    releases with a long one).
+    """
+    p1, p2, _ = obb_to_line(corners)
+    edge = p2 - p1
     angle = math.degrees(math.atan2(float(edge[1]), float(edge[0])))
     return normalize_angle(angle)
 
@@ -71,6 +92,8 @@ def normalize_angle(angle: float) -> float:
     angle = angle % 180.0
     if angle < 0.0:
         angle += 180.0
+    if angle >= 180.0:  # -1e-15 % 180.0 rounds to 180.0
+        angle = 0.0
     return angle
 
 

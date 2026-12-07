@@ -1,0 +1,57 @@
+# Stick colour references: Lab of the more colourful tip minus Lab of the body
+# (feature order da*, db*, dL*), mean and spread per class.
+# Produced by: python scripts/fit_colours.py --images /tmp/mikado-review/data/mikado-judge/datasets/mikado/images/train --labels /tmp/mikado-review/data/mikado-judge/datasets/mikado/labels/train
+#   --classes configs/classes.yaml --config configs/judge.yaml --output configs/colours.yaml
+#   (512 labelled sticks; leave-one-image-out accuracy 99.4%).
+# The windows (colour section of the config) must be the same when the references are used.
+# These values belong to ONE stick set and ONE camera / lighting setup.
+# Refit them for another set or camera.
+feature:
+- da
+- db
+- dL
+classes:
+  blue:
+    class_id: 1
+    mean:
+    - 1.63
+    - -56.01
+    - -35.34
+    std:
+    - 7.0
+    - 9.03
+    - 6.48
+    count: 97
+  red:
+    class_id: 2
+    mean:
+    - 22.59
+    - -16.78
+    - -9.31
+    std:
+    - 5.91
+    - 4.2
+    - 6.37
+    count: 81
+  yellow:
+    class_id: 3
+    mean:
+    - 0.38
+    - 29.36
+    - -11.74
+    std:
+    - 4.22
+    - 6.74
+    - 5.1
+    count: 136
+  green:
+    class_id: 4
+    mean:
+    - -4.44
+    - -6.07
+    - 0.82
+    std:
+    - 3.41
+    - 4.59
+    - 5.76
+    count: 198

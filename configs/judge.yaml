@@ -1,8 +1,13 @@
-# Movement detection thresholds — TUNE THESE
+# Movement detection. INTERIM: movement is judged by comparing the boxes of the
+# refined before/after observations; a later milestone replaces this with direct
+# pixel measurement. The two thresholds below are interim values, not tuned.
 movement:
-  centroid_displacement_px: 8    # pixels — flag if stick moved more than this
-  angle_change_deg: 1.5          # degrees — flag if stick rotated more than this
-  iou_threshold: 0.85            # flag if IoU between before/after OBB drops below this
+  centroid_displacement_px: 8    # interim: flag if the box centre moved more than this (pixels)
+  angle_change_deg: 1.5          # interim: flag if the box turned more than this (degrees)
+  # IoU test switched off (null). For a 1777 x 28 px stick box IoU < 0.85 already
+  # fires at a 0.23 mm sideways shift, a 0.29 deg turn or a 15% difference in box
+  # length -- below what a box can deliver. A number enables it (flag below this IoU).
+  iou_threshold: null
 
 # Stick matching parameters
 matching:
@@ -17,8 +22,78 @@ alignment:
   ransac_threshold: 5.0          # RANSAC reprojection threshold
   warn_if_features_below: 50     # warn user about camera instability
 
-# Detection
+# Detection: the network only PROPOSES sticks; geometry and colour are measured
+# from the pixels afterwards (sections refine / colour).
 detection:
-  confidence_threshold: 0.3      # YOLO confidence threshold
-  iou_nms_threshold: 0.5         # NMS IoU threshold (for YOLO11, not needed for YOLO26)
-  input_size: 640                # inference image size
+  # Must be chosen per model: run scripts/evaluate_sticks.py --conf 0.15 0.2 0.25 0.3 0.35
+  # on the val photos and take the value with the best "after refine + colour" row.
+  # Measured examples (14 val photos, 168 sticks, after refine):
+  #   old colour-class weights (v2): 0.1 -> 154 found, 3 false;
+  #   single-class YOLO26s, 120 epochs: 0.1 -> 40 false; 0.25 -> 155 found, 13 false,
+  #   5 duplicates; 0.30 -> 149 found, 9 false, 1 duplicate;
+  #   single-class YOLO26s, 300 epochs: 0.25 -> 160 found, 5 false, 1 duplicate.
+  confidence_threshold: 0.25
+  iou_nms_threshold: 0.5         # NMS IoU threshold (class-agnostic; not needed for YOLO26)
+  input_size: 1280               # inference image size (the weights are trained at 1280)
+
+# Physical stick set. All lengths below in mm are converted with the pixel scale.
+sticks:
+  length_mm: 180.0               # tip-to-tip length
+  width_mm: 3.0                  # diameter; refined boxes are rebuilt with this width
+  tip_length_mm: 23.0            # painted part at each end
+
+# Pixel scale. null = estimate per frame from the refined stick lengths.
+scale:
+  px_per_mm: null
+
+# Colour model of the mat (playing surface). Feature: chromaticity (a*, b*) / L*.
+mat:
+  lightness_floor: 20.0          # L* below this is replaced by it before dividing (dark pixels)
+  dark_lightness: 30.0           # below this L* the tolerances grow as dark_lightness / L* (noisy dark pixels, shadows)
+  max_distance: 0.3              # tolerance along the mat colour (towards/away from white: sheen, folds)
+  max_hue_distance: 0.2          # tolerance across the mat colour (hue change, e.g. glossy blue tips)
+  grid_cells: 12                 # grid of local mat colours along the longer image side
+  estimate_width: 640            # the model is estimated on a copy downscaled to this width (px)
+  iterations: 4                  # refinement passes of the local mat colours
+  min_cell_fraction: 0.25        # a grid cell needs this share of mat pixels for its own colour
+  letterbox_level: 16            # rows/columns darker than this (0-255) are letterbox bars, not picture
+
+# Geometry refinement of detector proposals.
+refine:
+  station_step_mm: 2.0           # distance between cross-sections used to snap the line sideways
+  search_halfwidth_mm: 4.0       # how far to each side of the proposal the stick is searched
+  min_run_width: 0.5             # a usable cross-section is 0.5 .. 1.5 stick widths wide
+  max_run_width: 1.5             #   (touching neighbours and crossings give wider runs: skipped)
+  min_stations: 8                # fewer usable cross-sections: keep the proposed line
+  max_bundle: 3                  # a run k * width wide (k <= this, within bundle_tolerance widths) is k touching
+  bundle_tolerance: 0.25         #   parallel sticks: the candidate centre nearest to the line is used
+  max_snap_mm: 1.5               # a snap that moves the middle of the proposal farther than this ...
+  max_snap_deg: 3.0              #   ... or turns it more than this is rejected (latched onto a neighbour)
+  snap_iterations: 2             # snap passes (the second uses the corrected angle)
+  end_probe_offset: 0.2          # end search also looks this many stick widths to each side
+  max_gap_mm: 2.0                # mat gaps up to this long do not end a stick
+  length_tolerance: 0.08         # a stick is never longer than length_mm * (1 + this)
+  guess_length_tolerance: 0.5    # same, during the first pass with the guessed scale
+  scale_guess_percentile: 75     # first scale guess: this percentile of the proposal lengths / length_mm
+  end_match_mm: 40.0             # a found end farther than this from the proposed end is not trusted
+  end_check_step_mm: 0.5         # step of the cross-sections checked near each end
+  clean_end_mm: 1.5              # an end is on the mat when the stick was seen alone up to this close to it
+  max_lone_width: 1.3            # near an end, a cross-section counts as this stick alone up to this many widths ...
+  max_lone_offset: 0.25          #   ... and with its centre at most this many widths off the line
+  min_foreign_offset: 0.5        # a one-width run farther off the line than this is another stick: the end search stops there
+  min_coverage: 0.75             # drop proposals whose refined line is less than this share non-mat
+  duplicate_offset_mm: 1.0       # two lines closer than this sideways on average (and ...
+  duplicate_angle_deg: 2.0       #   ... within this angle, ...
+  duplicate_overlap: 0.5         #   ... overlapping this share of the shorter one) are one stick
+  rescale_tolerance: 0.02        # refine again if the measured scale moves more than this
+  min_scale_sticks: 1            # sticks with both ends on mat needed to measure the scale
+
+# Stick colour from the painted tips (Lab of tip minus Lab of body).
+colour:
+  references: configs/colours.yaml  # fitted by scripts/fit_colours.py (path relative to repo root)
+  body_window: [0.35, 0.65]      # body window as fractions of the stick length
+  tip_window: [0.04, 0.11]       # tip window at each end (mirrored for the far end)
+  strip_halfwidth_mm: 0.5        # half-width of the sampled strip around the centre line
+  crossing_margin_mm: 0.3        # samples closer than half a stick width + this to another stick are not used
+  min_window_fraction: 0.5       # a tip window needs this share of free samples to be used
+  min_std: 1.0                   # floor for the per-class spread (Lab units)

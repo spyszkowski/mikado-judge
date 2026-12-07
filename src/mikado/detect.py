@@ -9,19 +9,45 @@ from typing import Any
 
 import numpy as np
 
-from mikado.utils import Corners, obb_centroid, obb_angle
+from mikado.utils import Corners, line_to_obb_corners, obb_angle, obb_centroid, obb_to_line
 
 logger = logging.getLogger(__name__)
+
+UNKNOWN_CLASS_ID = -1
+UNKNOWN_CLASS_NAME = "unknown"
 
 
 @dataclass
 class Stick:
-    """A single detected stick with oriented bounding box information."""
+    """A single stick: oriented box, class and confidence.
+
+    ``class_id``/``class_name`` are the colour of the stick (``-1``/``"unknown"``
+    when it is not known). ``hidden_ends`` marks ends that were not seen on the
+    mat and were placed from the known stick length; ``cut_by_border`` marks
+    sticks that leave the image.
+    """
 
     corners: Corners        # (4, 2) float32 array of corner points
     class_id: int
     confidence: float
     class_name: str = ""
+    colour_confidence: float = 0.0
+    hidden_ends: tuple[bool, bool] = (False, False)
+    cut_by_border: bool = False
+
+    @classmethod
+    def from_line(
+        cls,
+        p1: np.ndarray | tuple[float, float],
+        p2: np.ndarray | tuple[float, float],
+        width: float,
+        class_id: int = UNKNOWN_CLASS_ID,
+        confidence: float = 1.0,
+        class_name: str = UNKNOWN_CLASS_NAME,
+    ) -> "Stick":
+        """Build a stick from its centre line (tip to tip) and its width in pixels."""
+        corners = line_to_obb_corners(float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]), width)
+        return cls(corners=corners, class_id=class_id, confidence=confidence, class_name=class_name)
 
     @property
     def centroid(self) -> tuple[float, float]:
@@ -31,22 +57,72 @@ class Stick:
     def angle(self) -> float:
         return obb_angle(self.corners)
 
+    @property
+    def endpoints(self) -> tuple[np.ndarray, np.ndarray]:
+        """The two ends of the centre line (mid points of the short sides)."""
+        p1, p2, _ = obb_to_line(self.corners)
+        return p1, p2
+
+    @property
+    def length(self) -> float:
+        """Tip-to-tip length in pixels."""
+        p1, p2, _ = obb_to_line(self.corners)
+        return float(np.linalg.norm(p2 - p1))
+
+    @property
+    def width(self) -> float:
+        """Box width (short side) in pixels."""
+        return obb_to_line(self.corners)[2]
+
     def __repr__(self) -> str:
         cx, cy = self.centroid
         return (
             f"Stick(class={self.class_name!r}, conf={self.confidence:.2f}, "
-            f"centroid=({cx:.1f}, {cy:.1f}), angle={self.angle:.1f}°)"
+            f"centroid=({cx:.1f}, {cy:.1f}), angle={self.angle:.1f}°, length={self.length:.1f})"
         )
+
+
+def sticks_from_label_file(
+    path: str | Path,
+    image_width: int,
+    image_height: int,
+    class_names: dict[int, str],
+) -> list[Stick]:
+    """Read a YOLO-OBB label file (normalised corners) into pixel-space sticks.
+
+    Labels made from tip-to-tip clicks carry the exact stick geometry, so the
+    sticks get confidence 1.
+    """
+    sticks: list[Stick] = []
+    scale = np.array([image_width, image_height], dtype=np.float64)
+    for line in Path(path).read_text().splitlines():
+        parts = line.split()
+        if len(parts) != 9:
+            continue
+        class_id = int(parts[0])
+        corners = (np.array(parts[1:], dtype=np.float64).reshape(4, 2) * scale).astype(np.float32)
+        sticks.append(Stick(
+            corners=corners,
+            class_id=class_id,
+            confidence=1.0,
+            class_name=class_names.get(class_id, str(class_id)),
+        ))
+    return sticks
 
 
 class Detector:
     """Wraps Ultralytics YOLO-OBB model for stick detection.
 
-    Supports both YOLO11 and YOLO26 output formats.
+    The network only *proposes* sticks: geometry and colour are measured from the
+    pixels afterwards (``mikado.refine``, ``mikado.colour``). NMS is class-agnostic
+    (one stick must not survive as several colour classes). The confidence
+    threshold depends on the weights and is chosen per model with
+    ``scripts/evaluate_sticks.py --conf ...``. Works with single-class and colour-class weights and with both
+    YOLO11 and YOLO26 output formats.
 
     Args:
         model_path: Path to the .pt weights file.
-        confidence_threshold: Minimum confidence to include a detection.
+        confidence_threshold: Minimum confidence to include a proposal (per model).
         iou_nms_threshold: NMS IoU threshold (used by YOLO11, ignored by YOLO26).
         input_size: Inference image size (pixels).
         class_names: Optional mapping from class_id to name.
@@ -55,9 +131,9 @@ class Detector:
     def __init__(
         self,
         model_path: str | Path,
-        confidence_threshold: float = 0.3,
+        confidence_threshold: float = 0.25,
         iou_nms_threshold: float = 0.5,
-        input_size: int = 640,
+        input_size: int = 1280,
         class_names: dict[int, str] | None = None,
     ) -> None:
         try:
@@ -81,9 +157,9 @@ class Detector:
         detection = config.get("detection", {})
         return cls(
             model_path=model_path,
-            confidence_threshold=detection.get("confidence_threshold", 0.3),
+            confidence_threshold=detection.get("confidence_threshold", 0.25),
             iou_nms_threshold=detection.get("iou_nms_threshold", 0.5),
-            input_size=detection.get("input_size", 640),
+            input_size=detection.get("input_size", 1280),
         )
 
     def detect(self, frame: np.ndarray) -> list[Stick]:
@@ -100,6 +176,7 @@ class Detector:
             imgsz=self.input_size,
             conf=self.confidence_threshold,
             iou=self.iou_nms_threshold,
+            agnostic_nms=True,
             verbose=False,
         )
 

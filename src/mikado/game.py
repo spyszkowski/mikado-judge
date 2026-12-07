@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 
-from mikado.detect import Stick
+from mikado.detect import UNKNOWN_CLASS_ID, Stick
 from mikado.judge import JudgmentResult
 
 logger = logging.getLogger(__name__)
@@ -110,10 +110,11 @@ class GameManager:
         self.state.current_turn.result = result
         self.state.phase = TurnPhase.JUDGING
 
-        if not result.fault and result.removed_sticks:
-            removed = result.removed_sticks[0]
-            class_name = removed.class_name
-            points = self.points_config.get(class_name, 0)
+        if self._scores(result):
+            taken = result.target_stick
+            class_name = taken.class_name
+            unknown = taken.class_id == UNKNOWN_CLASS_ID
+            points = 0 if unknown else self.points_config.get(class_name, 0)
             self.state.current_turn.removed_stick_class = class_name
             self.state.current_turn.points_scored = points
             self.state.current_player.score += points
@@ -126,6 +127,17 @@ class GameManager:
 
         self.state.current_player.turns.append(self.state.current_turn)
         self.state.phase = TurnPhase.COMPLETE
+
+    @staticmethod
+    def _scores(result: JudgmentResult) -> bool:
+        """A turn scores when it is not a fault and exactly one stick, the
+        unambiguous target, was removed."""
+        return (
+            not result.fault
+            and len(result.removed_sticks) == 1
+            and not result.ambiguous_target
+            and result.target_stick is not None
+        )
 
     def next_turn(self) -> None:
         """Advance to the next player's turn."""

@@ -1,4 +1,9 @@
-"""Run YOLO-OBB inference on images or video and visualise detections.
+"""Observe sticks on images or video and visualise them.
+
+Runs the full stick observation (``mikado.pipeline``): the YOLO-OBB detector
+proposes sticks, the refiner measures their geometry from the pixels and the
+colour classifier reads the painted tips. Boxes are drawn in the stick colour
+(white = unknown colour).
 
 Usage:
     python scripts/run_inference.py --model weights/best.pt --input image.jpg
@@ -13,9 +18,10 @@ import logging
 from pathlib import Path
 
 import cv2
-import yaml
+import numpy as np
 
-from mikado.detect import Detector
+from mikado.detect import Stick
+from mikado.pipeline import StickObserver, build_observer
 from mikado.visualize import draw_sticks
 
 logger = logging.getLogger(__name__)
@@ -24,13 +30,21 @@ _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tiff"}
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 
 
-def _load_config(config_path: str) -> dict:
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+# Drawing colour (BGR) per stick colour class; anything else is drawn white.
+_CLASS_BGR = {"blue": (255, 80, 0), "red": (120, 60, 255), "yellow": (0, 200, 255), "green": (120, 255, 120)}
+_UNKNOWN_BGR = (255, 255, 255)
+
+
+def draw_observation(frame: np.ndarray, sticks: list[Stick]) -> np.ndarray:
+    """Draw every stick in the colour of its class."""
+    out = frame.copy()
+    for name in sorted({s.class_name for s in sticks}):
+        out = draw_sticks(out, [s for s in sticks if s.class_name == name], colour=_CLASS_BGR.get(name, _UNKNOWN_BGR))
+    return out
 
 
 def run_on_image(
-    detector: Detector,
+    observer: StickObserver,
     image_path: Path,
     show: bool,
     output_dir: Path | None,
@@ -40,9 +54,9 @@ def run_on_image(
         logger.error("Cannot read image: %s", image_path)
         return
 
-    sticks = detector.detect(frame)
-    vis = draw_sticks(frame, sticks)
-    logger.info("%s: detected %d sticks", image_path.name, len(sticks))
+    observation = observer.observe(frame)
+    vis = draw_observation(frame, observation.sticks)
+    logger.info("%s: %d sticks (%.2f px/mm)", image_path.name, len(observation.sticks), observation.px_per_mm)
 
     if output_dir:
         out_path = output_dir / image_path.name
@@ -55,7 +69,7 @@ def run_on_image(
 
 
 def run_on_video(
-    detector: Detector,
+    observer: StickObserver,
     video_path: Path,
     show: bool,
     output_path: Path | None,
@@ -79,8 +93,7 @@ def run_on_video(
         if not ok:
             break
 
-        sticks = detector.detect(frame)
-        vis = draw_sticks(frame, sticks)
+        vis = draw_observation(frame, observer.observe(frame).sticks)
 
         if writer:
             writer.write(vis)
@@ -97,7 +110,7 @@ def run_on_video(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run YOLO-OBB inference on images or video")
+    parser = argparse.ArgumentParser(description="Observe sticks (detect, refine, colour) on images or video")
     parser.add_argument("--model", required=True, help="Path to YOLO .pt weights file")
     parser.add_argument("--input", required=True, help="Image file, image directory, or video file")
     parser.add_argument("--output", default=None, help="Output file or directory for results")
@@ -111,8 +124,7 @@ def main() -> None:
         format="%(levelname)s: %(message)s",
     )
 
-    config = _load_config(args.config)
-    detector = Detector.from_config(args.model, config)
+    observer = build_observer(args.model, args.config)
 
     input_path = Path(args.input)
 
@@ -123,17 +135,17 @@ def main() -> None:
         images = [p for p in sorted(input_path.rglob("*")) if p.suffix.lower() in _IMAGE_EXTENSIONS]
         logger.info("Running inference on %d images", len(images))
         for img_path in images:
-            run_on_image(detector, img_path, args.show, output_dir)
+            run_on_image(observer, img_path, args.show, output_dir)
 
     elif input_path.suffix.lower() in _IMAGE_EXTENSIONS:
         output_dir = Path(args.output) if args.output else None
         if output_dir:
             output_dir.mkdir(parents=True, exist_ok=True)
-        run_on_image(detector, input_path, args.show, output_dir)
+        run_on_image(observer, input_path, args.show, output_dir)
 
     elif input_path.suffix.lower() in _VIDEO_EXTENSIONS:
         output_path = Path(args.output) if args.output else None
-        run_on_video(detector, input_path, args.show, output_path)
+        run_on_video(observer, input_path, args.show, output_path)
 
     else:
         logger.error("Unsupported input type: %s", input_path)

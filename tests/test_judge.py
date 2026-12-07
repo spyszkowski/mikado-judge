@@ -17,7 +17,7 @@ def _match(before_sticks, after_sticks, max_dist=50.0):
 
 class TestJudge:
     def setup_method(self):
-        self.judge = Judge(centroid_displacement_px=8.0, angle_change_deg=1.5, iou_threshold=0.85)
+        self.judge = Judge(centroid_displacement_px=8.0, angle_change_deg=1.5)
 
     def test_no_movement_no_fault(self, before_sticks, after_sticks_no_movement):
         match_result = _match(before_sticks, after_sticks_no_movement)
@@ -68,24 +68,18 @@ class TestJudge:
         result = judge_centroid_only.judge(match_result)
         assert not result.fault
 
-    def test_angle_change_triggers_fault(self, before_sticks):
-        """Rotating a non-target stick by 5° should trigger a fault."""
-        after = []
-        for i, s in enumerate(before_sticks):
-            extra_angle = 5.0 if i == 1 else 0.0  # rotate stick 1
-            after.append(make_stick(
-                cx=s.centroid[0], cy=s.centroid[1],
-                angle_deg=s.angle + extra_angle,
-                class_id=s.class_id, class_name=s.class_name,
-            ))
-        match_result = _match(before_sticks, after)
-        result = self.judge.judge(match_result)
-        # Stick 1 moved the most (angle 5°); it becomes the target unless there's
-        # something bigger. With default thresholds, at least one stick should be
-        # flagged.
-        # Accept that either it's a fault (other stick flagged) or not (it's the target).
-        # What matters is that the judge doesn't crash.
-        assert isinstance(result.fault, bool)
+    def test_angle_change_of_another_stick_is_a_fault(self, before_sticks):
+        """Stick 0 taken, stick 1 rotated by 5 deg (> 1.5 deg) -> FAULT caused by stick 1."""
+        after = [
+            make_stick(cx=s.centroid[0], cy=s.centroid[1], angle_deg=s.angle + (5.0 if i == 1 else 0.0),
+                       class_id=s.class_id, class_name=s.class_name)
+            for i, s in enumerate(before_sticks) if i != 0
+        ]
+        result = self.judge.judge(_match(before_sticks, after))
+        assert result.fault
+        assert result.target_stick is before_sticks[0]
+        assert [mv.before for mv in result.moved_sticks] == [before_sticks[1]]
+        assert result.moved_sticks[0].angle_change_deg == pytest.approx(5.0, abs=0.01)
 
     def test_target_stick_identified(self, before_sticks):
         """The stick with the largest displacement should be identified as the target."""
@@ -107,6 +101,11 @@ class TestJudge:
         assert not result.fault
         assert result.target_stick is None
 
+    def test_from_config_iou_off_when_null_or_missing(self):
+        assert Judge.from_config({"movement": {"iou_threshold": None}}).iou_threshold is None
+        assert Judge.from_config({}).iou_threshold is None
+        assert Judge().iou_threshold is None
+
     def test_from_config(self):
         config = {
             "movement": {
@@ -124,3 +123,83 @@ class TestJudge:
         match_result = _match(before_sticks, after_sticks_no_movement)
         result = self.judge.judge(match_result)
         assert len(result.all_movements) == 3  # one per matched pair
+
+
+def _shifted(stick, dx: float = 0.0, dy: float = 0.0):
+    return make_stick(cx=stick.centroid[0] + dx, cy=stick.centroid[1] + dy, angle_deg=stick.angle,
+                      class_id=stick.class_id, class_name=stick.class_name)
+
+
+class TestTargetRules:
+    """One test per row of the target table (sticks that disappeared -> target, fault)."""
+
+    def setup_method(self):
+        self.judge = Judge(centroid_displacement_px=8.0, angle_change_deg=1.5)
+
+    # --- exactly one stick disappeared: that stick is the target -------------------
+
+    def test_one_removed_clean_is_ok(self, before_sticks, after_sticks_target_removed):
+        result = self.judge.judge(_match(before_sticks, after_sticks_target_removed))
+        assert not result.fault
+        assert result.target_stick is before_sticks[0]
+        assert not result.ambiguous_target
+        assert result.moved_sticks == []
+
+    def test_one_removed_and_another_pushed_is_a_fault(self, before_sticks, after_sticks_fault):
+        """Target removed cleanly + blue pushed 20 px: the pushed stick must not be
+        excused as the target."""
+        result = self.judge.judge(_match(before_sticks, after_sticks_fault))
+        assert result.fault
+        assert result.target_stick is before_sticks[0]
+        assert [mv.before for mv in result.moved_sticks] == [before_sticks[1]]
+        assert result.moved_sticks[0].centroid_displacement_px == pytest.approx(20.0, abs=0.01)
+
+    # --- nothing disappeared: the stick that moved most is the target --------------
+
+    def test_none_removed_nothing_moved(self, before_sticks, after_sticks_no_movement):
+        result = self.judge.judge(_match(before_sticks, after_sticks_no_movement))
+        assert not result.fault
+        assert result.target_stick is None
+        assert not result.ambiguous_target
+
+    def test_none_removed_one_moved_is_the_target(self, before_sticks):
+        after = [_shifted(before_sticks[0], dy=20.0)] + [_shifted(s) for s in before_sticks[1:]]
+        result = self.judge.judge(_match(before_sticks, after))
+        assert not result.fault
+        assert result.target_stick is before_sticks[0]
+
+    def test_none_removed_two_moved_is_a_fault(self, before_sticks):
+        after = [_shifted(before_sticks[0], dx=30.0), _shifted(before_sticks[1], dx=12.0), _shifted(before_sticks[2])]
+        result = self.judge.judge(_match(before_sticks, after))
+        assert result.fault
+        assert result.target_stick is before_sticks[0]           # moved most
+        assert [mv.before for mv in result.moved_sticks] == [before_sticks[1]]
+
+    # --- two or more disappeared: no target ---------------------------------------
+
+    def test_two_removed_alone_is_not_a_fault(self, before_sticks):
+        result = self.judge.judge(_match(before_sticks, [_shifted(before_sticks[2])]))
+        assert not result.fault
+        assert result.ambiguous_target
+        assert result.target_stick is None
+        assert len(result.removed_sticks) == 2
+
+    def test_two_removed_and_a_moved_stick_is_a_fault(self, before_sticks):
+        result = self.judge.judge(_match(before_sticks, [_shifted(before_sticks[2], dy=20.0)]))
+        assert result.fault
+        assert result.ambiguous_target
+        assert result.target_stick is None
+        assert [mv.before for mv in result.moved_sticks] == [before_sticks[2]]
+
+
+class TestIouCriterion:
+    def test_iou_off_by_default_and_on_when_set(self, before_sticks):
+        """A 2 px sideways shift of a thin box drops its IoU far below 0.85 although it is
+        below the pixel threshold: only an explicit IoU threshold flags it."""
+        after = [_shifted(before_sticks[0], dy=2.0)] + [_shifted(s) for s in before_sticks[1:]]
+        match = _match([*before_sticks], after)
+        off = Judge().judge(match)
+        on = Judge(iou_threshold=0.85).judge(match)
+        assert off.all_movements[0].iou < 0.85
+        assert not off.all_movements[0].moved
+        assert on.all_movements[0].moved

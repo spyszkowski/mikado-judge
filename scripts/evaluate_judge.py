@@ -2,6 +2,10 @@
 
 The ground truth CSV has columns:
     before_image, after_image, expected_fault (0 or 1)
+Image paths are tried as given, then relative to the CSV's folder.
+
+Both frames go through the stick observer (detect -> refine -> colour), then
+alignment, matching and the judge (``mikado.pipeline.judge_turn``).
 
 Usage:
     python scripts/evaluate_judge.py \\
@@ -22,8 +26,8 @@ import cv2
 import yaml
 
 from mikado.align import FrameAligner
-from mikado.detect import Detector
 from mikado.judge import Judge
+from mikado.pipeline import StickObserver, build_observer, judge_turn
 from mikado.track import StickMatcher
 
 logger = logging.getLogger(__name__)
@@ -41,9 +45,17 @@ class EvalResult:
         return self.expected_fault == self.predicted_fault
 
 
+def resolve_image_path(value: str, csv_dir: Path) -> Path:
+    """The path as given if it exists, otherwise relative to the CSV's folder."""
+    path = Path(value)
+    if path.exists() or path.is_absolute():
+        return path
+    return csv_dir / path
+
+
 def evaluate(
     ground_truth_csv: Path,
-    detector: Detector,
+    observer: StickObserver,
     aligner: FrameAligner,
     matcher: StickMatcher,
     judge: Judge,
@@ -55,8 +67,8 @@ def evaluate(
         rows = list(reader)
 
     for row in rows:
-        before_path = Path(row["before_image"])
-        after_path = Path(row["after_image"])
+        before_path = resolve_image_path(row["before_image"], ground_truth_csv.parent)
+        after_path = resolve_image_path(row["after_image"], ground_truth_csv.parent)
         expected = bool(int(row["expected_fault"]))
 
         before_frame = cv2.imread(str(before_path))
@@ -66,14 +78,7 @@ def evaluate(
             logger.warning("Cannot load images: %s / %s", before_path, after_path)
             continue
 
-        alignment = aligner.align(before_frame, after_frame)
-        after_aligned = alignment.aligned_frame
-
-        before_sticks = detector.detect(before_frame)
-        after_sticks = detector.detect(after_aligned)
-
-        match_result = matcher.match(before_sticks, after_sticks)
-        judgment = judge.judge(match_result)
+        judgment = judge_turn(before_frame, after_frame, observer, aligner, matcher, judge).result
 
         result = EvalResult(
             before_image=str(before_path),
@@ -134,12 +139,12 @@ def main() -> None:
     with open(args.config) as f:
         config = yaml.safe_load(f)
 
-    detector = Detector.from_config(args.model, config)
+    observer = build_observer(args.model, args.config)
     aligner = FrameAligner.from_config(config)
     matcher = StickMatcher.from_config(config)
     judge = Judge.from_config(config)
 
-    results = evaluate(Path(args.ground_truth), detector, aligner, matcher, judge)
+    results = evaluate(Path(args.ground_truth), observer, aligner, matcher, judge)
     print_metrics(results)
 
 
