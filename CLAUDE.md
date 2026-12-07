@@ -13,47 +13,71 @@ to detect all sticks, track them across frames, and determine whether
 a fault occurred — i.e., whether any non-target stick moved during a
 player's turn.
 
+
 ## Technical Architecture
 
 ```
-Camera (phone) → Capture frames → YOLO-OBB detection → Stick tracking → Fault judgment
-                                       ↓
-                              Per-stick: position, angle, class
-                                       ↓
-                         Compare before/after → Did non-target sticks move?
+before photo ─┐
+              ├─ align: ORB + RANSAC homography warps "after" onto "before"
+after photo ──┘
+  each photo (StickObserver, mikado.pipeline):
+     detect  — YOLO-OBB, one class: proposals only
+     refine  — line, ends and pixel scale measured from the pixels (mat colour model)
+     colour  — tip colour vs. fitted references (configs/colours.yaml)
+  match sticks (Hungarian) → judge (target + moved sticks) → score (game)
 ```
 
-### Core Pipeline (Phase 1 — implement this first)
+`mikado.pipeline.judge_turn(before, after, observer, aligner, matcher, judge)`
+is the one function that runs a turn; demo.py, evaluate_judge.py and
+notebooks/visualize_detections.ipynb all use it.
 
-1. **Frame capture**: Capture a "before" frame and an "after" frame
-   for each player turn (manual trigger — user taps a button).
+**Interim:** movement is still judged by comparing two refined observations
+(box centre shift in pixels and angle change). This is a stop-gap until movement
+is measured directly in the pixels (see `docs/next_steps.md`).
 
-2. **Stick detection**: Run YOLO-OBB on each frame to get oriented
-   bounding boxes for every stick. Each detection includes:
-   - 4 corner points of the rotated bounding box
-   - Class label (stick color/type)
-   - Confidence score
+### Core Pipeline (Phase 1)
 
-3. **Frame alignment**: Before comparing frames, align them using
-   homography estimation (ORB features + RANSAC). This corrects for
-   small camera movements between the before/after shots.
+1. **Frame capture**: a "before" and an "after" frame per player turn
+   (manual trigger).
 
-4. **Stick matching**: Match sticks between frames using a combination
-   of centroid distance, angle similarity, and class label. Use the
-   Hungarian algorithm (scipy.optimize.linear_sum_assignment) for
-   optimal matching.
+2. **Frame alignment** (`align.py`): ORB features + RANSAC homography;
+   the after frame is warped onto the before frame before anything else.
 
-5. **Movement detection**: For each matched stick pair, compute:
-   - Centroid displacement (pixels)
-   - Angle change (degrees)
-   - IoU between the two OBBs
-   Flag a stick as "moved" if displacement > threshold OR
-   angle change > threshold.
+3. **Stick detection** (`detect.py`): YOLO-OBB proposes sticks (single class,
+   full frame at imgsz 1280, class-agnostic NMS). The confidence threshold
+   depends on the weights and is chosen per model with
+   `scripts/evaluate_sticks.py --conf ...`.
 
-6. **Fault judgment**: If any stick OTHER than the one being removed
-   was flagged as "moved", it's a fault. The removed stick is
-   identified as the one with the largest displacement or the one
-   that disappeared (present in "before" but not matched in "after").
+4. **Geometry refinement** (`mat.py`, `refine.py`): a per-frame colour model of
+   the mat separates mat from stick pixels; each proposal is snapped sideways
+   onto the stick, both ends are found where the stick meets the mat (hidden
+   ends are placed with the known length), mostly-mat proposals and duplicates
+   are dropped, the pixel scale is measured from the stick length.
+
+5. **Colour** (`colour.py`): CIELAB of the more colourful tip minus the body,
+   nearest class centre of the fitted references; `unknown` if no tip is usable.
+
+6. **Stick matching** (`track.py`): Hungarian algorithm on centroid distance,
+   angle difference and colour class mismatch. Unmatched before-sticks =
+   removed, unmatched after-sticks = new.
+
+7. **Fault judgment** (`judge.py`). The target is the stick that was taken:
+
+   | Sticks that disappeared | Target | Fault |
+   |---|---|---|
+   | exactly one | that stick | any matched stick moved |
+   | none | the stick that moved most, if any moved | two or more sticks moved |
+   | two or more | none (`ambiguous_target=True`) | any matched stick moved |
+
+   A matched stick "moved" when its centre shifted more than
+   `movement.centroid_displacement_px` or it turned more than
+   `movement.angle_change_deg` (interim values). The IoU test is off
+   (`movement.iou_threshold: null`): for a long thin box IoU reacts far below
+   what a box can measure.
+
+8. **Scoring** (`game.py`): points for the target's colour when the turn is not
+   a fault, exactly one stick was removed and the target is not ambiguous;
+   unknown colour scores 0.
 
 ### Enhanced Pipeline (Phase 2 — implement after Phase 1 works)
 
@@ -82,59 +106,42 @@ be configurable in configs/classes.yaml. The user's set may use
 different colors — what matters is that sticks are distinguishable
 by the color of their tips.
 
-The sticks are thin wooden dowels, roughly 17cm long and 3mm diameter.
+The sticks are thin wooden dowels, 180 mm long and 3 mm in diameter, with
+23 mm painted tips (`sticks` section of configs/judge.yaml).
 When piled up, there is heavy overlap and occlusion.
+
 
 ## Key Technical Challenges
 
 ### Challenge 1: Thin overlapping objects
-Sticks are very thin (just a few pixels wide at typical camera
-distances) and heavily overlap. The OBB detector must learn to
-distinguish individual sticks even when they cross over each other.
-- Use high resolution input (imgsz=640 minimum, 1024 if GPU allows)
-- Annotate occluded sticks at their full estimated extent
-- Use mosaic augmentation to increase density variation
+A stick is about 1777 x 28 px in a 4624x3472 photo. The detector sees the full
+frame at imgsz 1280 (about 490 x 8 px per stick) and only has to propose
+sticks; precise geometry comes from refine at full resolution. Train and
+infer on whole frames so that every training box is a whole stick.
 
 ### Challenge 2: Precise movement detection
-Small movements (1-2mm) can constitute a fault. The system needs
-sub-pixel level precision for movement detection.
-- Frame alignment via homography is critical
-- Compare stick angles (even 0.5 degree change matters)
-- Use centroid + angle + IoU as a combined movement metric
-- Movement threshold should be configurable and tunable
+Small movements (1-2 mm) can constitute a fault. Frame alignment is critical;
+the current box comparison is interim and is to be replaced by direct pixel
+measurement.
 
 ### Challenge 3: Hand occlusion
-The player's hand enters the frame to pick up a stick, potentially
-occluding other sticks and causing false positives.
-- Phase 1: Use before/after frames (hand not in frame)
-- Phase 2: MediaPipe hand segmentation to mask hand region
+- Phase 1: before/after frames (hand not in frame)
+- Phase 2: MediaPipe hand segmentation to mask the hand region
 
 ### Challenge 4: Camera instability
-Mobile phone on a tripod still has micro-movements, and the user
-may nudge the setup between shots.
 - ORB + RANSAC homography alignment between frames
-- Reject alignment if too few features match (camera was moved
-  too much — ask user to recalibrate)
+- Too few inliers: the alignment is reported as unreliable
 
 ### Challenge 5: Stick identity across frames
-After a stick is removed, the pile shifts slightly. Need to match
-which stick in frame B corresponds to which stick in frame A.
-- Hungarian algorithm on a cost matrix combining:
-  - Centroid distance (weight: 0.4)
-  - Angle difference (weight: 0.3)
-  - Class match (weight: 0.3)
-- Unmatched sticks in frame A = removed sticks
-- Unmatched sticks in frame B = likely false positives or
-  previously occluded sticks now visible
+- Hungarian algorithm on centroid distance (0.4), angle difference (0.3)
+  and colour class (0.3)
+- Unmatched sticks in before = removed; unmatched in after = false
+  positives or previously hidden sticks
 
 ### Challenge 6: Limited training data and hardware
-Training happens on Google Colab (free T4 GPU). Dataset may be small
-initially (50-100 images).
-- Always use transfer learning from pretrained OBB weights
-- Start with yolo26s-obb.pt (or yolo11s-obb.pt as fallback)
-- Use aggressive augmentation: degrees=180, mosaic, HSV shifts
-- Semi-automated labeling: train rough model, predict on unlabeled
-  frames, import into CVAT for correction
+Training happens on Google Colab (T4). The dataset is small (68 labelled
+photos). Transfer learning from pretrained OBB weights, strong geometric
+augmentation, optional Blender synthetic data at 1280x960.
 
 ### Challenge 7: Annotation efficiency
 Annotating rotated bounding boxes is extremely slow for thin objects.
@@ -161,8 +168,10 @@ Annotate polylines in CVAT (2 points per stick: tip to tip)
 ```
 
 Thickness per stick class is configured in `configs/classes.yaml`
-under `thickness_px`. Use `scripts/visualize_obb.py` to verify
-the conversion looks correct before training.
+under `thickness_px` (28 px for the 4624x3472 phone photos). Use
+`scripts/visualize_obb.py` to verify the conversion looks correct before
+training. The colour labels are still required: the detector is trained
+single-class, but `scripts/fit_colours.py` fits the colour references from them.
 
 ## Tech Stack
 
@@ -175,211 +184,104 @@ the conversion looks correct before training.
 - **Google Colab** — training (via notebooks/)
 - **Google Drive** — dataset and model weight storage
 
+
 ## Project Structure
 
 ```
 mikado-judge/
-├── CLAUDE.md                       # This file
-├── README.md                       # Project overview + quickstart
-├── .gitignore                      # Exclude data, weights, venv
-├── pyproject.toml                  # Dependencies
-│
+├── CLAUDE.md / README.md / pyproject.toml
 ├── configs/
-│   ├── classes.yaml                # Stick class definitions (editable)
+│   ├── classes.yaml                # Class names (colours), points, label thickness
+│   ├── colours.yaml                # Colour references (written by fit_colours.py)
 │   ├── dataset_colab.yaml          # Dataset paths for Colab training
-│   ├── dataset_local.yaml          # Dataset paths for local inference
-│   └── judge.yaml                  # Judgment thresholds and parameters
-│
+│   ├── dataset_local.yaml          # Dataset paths for local evaluation
+│   └── judge.yaml                  # All tunable values of the pipeline
 ├── src/mikado/
-│   ├── __init__.py
-│   ├── detect.py                   # YOLO-OBB inference wrapper
+│   ├── detect.py                   # Stick dataclass, YOLO-OBB wrapper, label reader
+│   ├── mat.py                      # Mat colour model (chromaticity, local grid)
+│   ├── refine.py                   # Geometry refinement of proposals, pixel scale
+│   ├── colour.py                   # Tip colour features and classifier
+│   ├── pipeline.py                 # StickObserver, build_observer, judge_turn
 │   ├── align.py                    # Frame alignment (homography)
 │   ├── track.py                    # Stick matching across frames
-│   ├── judge.py                    # Fault detection logic
-│   ├── hand_mask.py                # MediaPipe hand masking
-│   ├── game.py                     # Game state management
+│   ├── judge.py                    # Target and fault rules
+│   ├── game.py                     # Players, turns, scoring
+│   ├── hand_mask.py                # MediaPipe hand masking (Phase 2)
 │   ├── visualize.py                # Debug overlays and result display
 │   └── utils.py                    # OBB geometry helpers
-│
-├── scripts/
-│   ├── extract_frames.py           # Extract key frames from videos
-│   ├── prepare_dataset.py          # Build YOLO dataset from annotations
-│   ├── cvat_to_yolo_obb.py         # Convert CVAT export to YOLO-OBB txt
-│   ├── split_dataset.py            # Train/val split by game session
-│   ├── run_inference.py            # Run detection on image/video
-│   ├── evaluate_judge.py           # Test judge accuracy on labeled turns
-│   ├── semi_auto_label.py          # Generate pre-annotations for CVAT
-│   └── demo.py                     # Interactive demo (webcam/video)
-│
+├── scripts/                        # see README "Key Scripts"
 ├── notebooks/
-│   ├── train.ipynb                 # Colab training notebook
-│   ├── evaluate.ipynb              # Model evaluation
-│   └── visualize_detections.ipynb  # Debug visualization
-│
-├── tests/
-│   ├── conftest.py                 # Shared fixtures
-│   ├── test_align.py               # Frame alignment tests
-│   ├── test_track.py               # Stick matching tests
-│   ├── test_judge.py               # Fault detection tests
-│   └── test_utils.py               # Geometry helper tests
-│
+│   ├── train.ipynb                 # Colab training + stick-level evaluation
+│   ├── evaluate.ipynb              # Model evaluation (mAP + stick-level table)
+│   └── visualize_detections.ipynb  # Debug visualisation of one turn
+├── tests/                          # pytest; synthetic renderer in tests/helpers.py
 └── docs/
-    ├── annotation_guide.md         # CVAT annotation instructions
-    └── training_guide.md           # Colab training walkthrough
+    ├── annotation_guide.md
+    └── training_guide.md
 ```
 
 ## File Details
 
 ### configs/judge.yaml
-```yaml
-# Movement detection thresholds — TUNE THESE
-movement:
-  centroid_displacement_px: 8    # pixels — flag if stick moved more than this
-  angle_change_deg: 1.5          # degrees — flag if stick rotated more than this
-  iou_threshold: 0.85            # flag if IoU between before/after OBB drops below this
-
-# Stick matching parameters
-matching:
-  max_centroid_distance_px: 50   # don't match sticks further apart than this
-  centroid_weight: 0.4           # weight in cost matrix
-  angle_weight: 0.3
-  class_weight: 0.3
-
-# Frame alignment
-alignment:
-  min_features: 20               # minimum ORB features for reliable alignment
-  ransac_threshold: 5.0          # RANSAC reprojection threshold
-  warn_if_features_below: 50    # warn user about camera instability
-
-# Detection
-detection:
-  confidence_threshold: 0.3      # YOLO confidence threshold
-  iou_nms_threshold: 0.5         # NMS IoU threshold (for YOLO11, not needed for YOLO26)
-  input_size: 640                # inference image size
-```
+Sections: `movement` (interim thresholds, IoU off), `matching`, `alignment`,
+`detection` (confidence threshold per model, input size 1280), `sticks`
+(length 180 mm, width 3 mm, tip 23 mm), `scale` (`px_per_mm: null` = measure
+per frame), `mat`, `refine`, `colour` (`references: configs/colours.yaml`).
+Every length is in mm and converted with the pixel scale. Code defaults equal
+the YAML values (checked by `tests/test_pipeline.py`).
 
 ### configs/classes.yaml
-```yaml
-# Define your Mikado stick classes here.
-# Adjust to match your physical set.
-names:
-  0: mikado
-  1: blue
-  2: red
-  3: yellow
-  4: green
+`names` (0 mikado, 1 blue, 2 red, 3 yellow, 4 green), `points` per colour,
+`thickness_px` for polyline → OBB conversion (28 px at 4624x3472).
 
-# Point values per class
-points:
-  mikado: 20
-  blue: 10
-  red: 5
-  yellow: 2
-  green: 3
+### src/mikado/detect.py
+`Stick` (corners, class id/name = colour, confidence, hidden ends, cut by
+border); `Detector` (Ultralytics YOLO-OBB, YOLO11 and YOLO26 output, single- or
+multi-class weights; the class it predicts is ignored downstream);
+`sticks_from_label_file`.
 
-# Thickness in pixels for OBB generation from polyline annotations.
-# Calibrated for 1280x720 resolution at ~50cm camera distance.
-thickness_px:
-  mikado: 10
-  blue: 7
-  red: 7
-  yellow: 7
-  green: 7
-  default: 7
-```
+### src/mikado/pipeline.py
+`StickObserver.observe(frame)` → `Observation(sticks, px_per_mm, mat)`;
+`build_observer(model, config, colours)`; `judge_turn(...)` → `TurnJudgment`
+(judgment, both observations, alignment).
 
-### src/mikado/utils.py — Key geometry functions needed:
-- `obb_to_corners(cx, cy, w, h, angle)` → 4 corner points
-- `obb_centroid(obb)` → (cx, cy)
-- `obb_angle(obb)` → angle in degrees
-- `obb_iou(obb1, obb2)` → intersection over union for rotated boxes
-- `angle_diff(a1, a2)` → smallest angle between two angles (handles wrapping)
-- `normalize_angle(angle)` → normalize to [0, 180) since sticks are symmetric
-- `line_to_obb_corners(x1, y1, x2, y2, thickness)` → 4 OBB corners from polyline + thickness
+### src/mikado/judge.py
+`Judge.judge(MatchResult)` → `JudgmentResult(fault, target_stick, moved_sticks,
+all_movements, removed_sticks, new_sticks, ambiguous_target)`; rules in the
+table above.
 
-### src/mikado/detect.py — Wraps YOLO inference:
-- Load model once, run on frames
-- Return list of Stick objects with: corners, centroid, angle, class_id, confidence
-- Filter by confidence threshold
-- Handle both YOLO11 and YOLO26 output formats
+### src/mikado/game.py
+Players, turns, scoring of `result.target_stick` (see step 8).
 
-### src/mikado/align.py — Frame alignment:
-- Extract ORB features from both frames
-- Match features using BFMatcher
-- Estimate homography with RANSAC
-- Warp the "after" frame to align with "before" frame
-- Return alignment quality score (number of inliers)
-- Important: align BEFORE running detection, or transform detection
-  coordinates after detection — choose one approach consistently
+### scripts/evaluate_sticks.py
+The number that matters for a detector: sticks found, false sticks, duplicates,
+end-point error in mm, colour accuracy, against labelled photos. `--conf` takes
+several values and prints one "after refine + colour" row per value.
 
-### src/mikado/track.py — Stick matching between frames:
-- Build cost matrix between before-sticks and after-sticks
-- Cost = weighted combination of centroid distance, angle diff, class mismatch
-- Solve with Hungarian algorithm
-- Return: matched pairs, unmatched_before (removed), unmatched_after (new)
-
-### src/mikado/judge.py — The core judgment:
-- Takes before_sticks and after_sticks (already matched)
-- For each matched pair, compute displacement and angle change
-- Identify the "target stick" (the one being removed — largest displacement
-  or present in before but not after)
-- If any OTHER matched stick exceeds movement thresholds → FAULT
-- Return: JudgmentResult with fault (bool), moved_sticks (list),
-  target_stick, details (per-stick movements)
-
-### src/mikado/game.py — Game state:
-- Track players (2+), current turn, scores
-- Manage game flow: wait for turn → capture before → wait → capture after → judge
-- Keep history of all turns and their results
-- Handle scoring when a stick is successfully removed
-
-### scripts/extract_frames.py
-- Input: directory of video files
-- For each video, extract 3 frames: first (before), middle (during), last (after)
-- Also extract 1 frame per second as additional training candidates
-- Skip near-duplicate frames (SSIM > 0.98)
-- Save with naming convention: {video_name}_f{frame_num}.png
-- CLI with argparse
-
-### scripts/cvat_to_yolo_obb.py
-- Input: CVAT export directory (XML or YOLO OBB 1.1 format)
-- Convert to YOLO-OBB format if needed:
-  `class_id x1 y1 x2 y2 x3 y3 x4 y4` (normalized 0-1)
-- Validate: check that all coordinates are within [0,1], all class IDs valid
-- Report statistics: images annotated, sticks per image, class distribution
-
-### scripts/prepare_dataset.py
-- Input: frames directory + labels directory
-- Organize into YOLO dataset structure (train/val split)
-- Keep frames from the same video session together (don't leak)
-- Generate dataset.yaml with correct paths
-- Report dataset statistics
+### scripts/fit_colours.py
+Fits `configs/colours.yaml` on the train photos (labels with colour ids).
 
 ### scripts/demo.py
-- Interactive demo for testing the full pipeline
-- Mode 1: Load two images (before/after), run judge, show result
-- Mode 2: Live camera — press 'b' for before, 'a' for after, auto-judge
-- Visualize: draw OBBs on both frames, highlight moved sticks in red,
-  show displacement arrows, display FAULT/OK verdict
+Image pair (`--before/--after`, `--output`, `--no-show`) or live camera
+(`--camera`); draws matched sticks (green ok, red moved, orange target),
+removed (magenta) and new (cyan) sticks and the verdict.
 
-### notebooks/train.ipynb
-- Mount Google Drive
-- pip install ultralytics
-- git clone the repo
-- Load dataset from Drive
-- Train with recommended hyperparameters:
-  - model: yolo26s-obb.pt (fallback: yolo11s-obb.pt)
-  - epochs: 100
-  - imgsz: 640
-  - batch: 16
-  - patience: 20
-  - degrees: 180
-  - mosaic: 0.5
-  - hsv_s: 0.3, hsv_v: 0.3
-  - cache: "ram"
-- Save weights to Drive
-- Show validation metrics and sample predictions
-- Include resume cell for interrupted training
+### notebooks/train.ipynb — training defaults
+- model: `BASE_MODEL = 'yolo26s-obb.pt'`, `single_cls=True` (label files keep
+  their colour ids for fit_colours.py); measured on the 14 val photos after
+  300 epochs at confidence 0.25: 160/168 sticks found, 1 duplicate, 5 false,
+  end-point error 0.49 mm median (120 epochs was clearly worse)
+- full frames, `imgsz=1280`, `batch=4` (T4)
+- `epochs=300`, `patience=80`, `cache='ram'`
+- augmentation: `degrees=180, flipud=0.5, fliplr=0.5, mosaic=0.5,
+  close_mosaic=20, scale=0.3, translate=0.1, hsv_h=0.015, hsv_s=0.5, hsv_v=0.3`
+- optimizer and loss weights: library defaults
+- optional synthetic data (`SYNTHETIC_COUNT`) rendered with mikado-blender at
+  `--resolution default` (1280x960) and copied into the train split
+- afterwards: `model.val`, `evaluate_sticks.py` sweep over
+  `--conf 0.15 0.2 0.25 0.3 0.35` (copy the best value into
+  `detection.confidence_threshold`), sample predictions, weights to Drive,
+  `fit_colours.py` on the train split
 
 ## Code Style and Conventions
 

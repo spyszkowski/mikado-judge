@@ -11,10 +11,16 @@
 ## Full Workflow
 
 ```
-Record videos → extract_frames.py → Annotate in CVAT → cvat_to_yolo_obb.py
+Record videos → extract_frames.py → Annotate in CVAT → lines_to_obb.py
     → prepare_dataset.py → Upload to Drive → train.ipynb → Download best.pt
+    → evaluate_sticks.py (confidence threshold) → fit_colours.py
     → run_inference.py / demo.py
 ```
+
+The detector is trained with **one class** ("stick"): it only proposes where
+sticks are. Geometry is measured from the pixels afterwards (refine) and the
+colour is read from the painted tips (colour references fitted from the
+labelled photos). The label files keep their colour class ids for that fit.
 
 ---
 
@@ -45,13 +51,13 @@ This extracts ~1 frame per second, skipping near-duplicates.
 
 See [annotation_guide.md](annotation_guide.md) for detailed instructions.
 
-Export in **YOLO OBB 1.1** format.
+Export in **CVAT for images 1.1** format (keeps the polylines).
 
 ## Step 4: Convert Annotations
 
 ```bash
-python scripts/cvat_to_yolo_obb.py \
-    --input cvat_export/ \
+python scripts/lines_to_obb.py \
+    --cvat-xml annotations.xml \
     --output labels/ \
     --classes configs/classes.yaml
 ```
@@ -88,28 +94,55 @@ MyDrive/
 
 1. Open `notebooks/train.ipynb` in Google Colab.
 2. Set **Runtime → Change runtime type → T4 GPU**.
-3. Update `DRIVE_ROOT`, `DATASET_DIR`, and `REPO_URL` in the config cell.
+3. Update `DRIVE_ROOT` and the paths in the config cell.
 4. Run all cells in order.
 
-Training ~100 epochs on 50–100 images takes about 20–40 minutes on T4.
+The notebook trains on the full photos at `imgsz=1280` with `single_cls=True`.
+Optional synthetic images (`SYNTHETIC_COUNT`) are rendered with mikado-blender at
+its default resolution (1280x960, seconds per image) and copied into the train split.
 
-### Recommended hyperparameters (small dataset)
+### Training settings
 
 | Parameter  | Value  | Reason |
 |------------|--------|--------|
-| `epochs`   | 100    | With early stopping (patience=20), often converges earlier |
-| `imgsz`    | 640    | Balance of detail vs speed; use 1024 if GPU allows |
-| `batch`    | 16     | T4 handles 16 at 640px comfortably |
-| `degrees`  | 180    | Sticks have no preferred orientation |
-| `mosaic`   | 0.5    | Helps model see more stick configurations per image |
-| `hsv_s/v`  | 0.3    | Lighting variation compensation |
+| model      | `yolo26s-obb.pt` | measured best on the val photos; see the note in the notebook |
+| `single_cls` | True | colour is read from the tips, not by the detector |
+| `imgsz`    | 1280   | full frame; a stick is ~490 px long at this size |
+| `batch`    | 4      | fits a T4 at 1280 |
+| `epochs` / `patience` | 300 / 80 | 120 epochs was clearly worse than 300 |
+| `degrees`, `flipud`, `fliplr` | 180, 0.5, 0.5 | sticks have no preferred orientation |
+| `mosaic` / `close_mosaic` | 0.5 / 20 | more configurations per image; clean last epochs |
+| `scale`, `translate` | 0.3, 0.1 | moderate, sticks stay visible |
+| `hsv_h/s/v` | 0.015 / 0.5 / 0.3 | lighting variation |
+| optimizer, loss weights | library defaults | |
 
-## Step 8: Download Best Weights
+## Step 8: Evaluate, choose the threshold, fit colours
 
-After training, weights are saved to Drive at:
-`MyDrive/mikado-judge/weights/mikado_v1_<timestamp>_best.pt`
+The notebook then runs `model.val` and the stick-level evaluation on the val
+photos — the number that matters (sticks found, false sticks, end-point error
+in mm):
 
-Download them and place locally at `weights/best.pt` (path excluded from git).
+```bash
+python scripts/evaluate_sticks.py --model weights/best.pt \
+    --images datasets/mikado/images/val --labels datasets/mikado/labels/val \
+    --conf 0.15 0.2 0.25 0.3 0.35
+```
+
+The right confidence threshold depends on the weights. Take the value with the
+best "after refine + colour" row (many sticks found, few false sticks and
+duplicates) and copy it into `detection.confidence_threshold` in
+`configs/judge.yaml`.
+
+Fit the colour references on the train photos (needs the colour labels):
+
+```bash
+python scripts/fit_colours.py \
+    --images datasets/mikado/images/train --labels datasets/mikado/labels/train \
+    --output configs/colours.yaml
+```
+
+Weights are saved to Drive as `weights/<RUN_NAME>_<timestamp>_best.pt`. Download
+them and place locally at `weights/best.pt` (path excluded from git).
 
 ## Step 9: Run Inference
 
@@ -124,8 +157,8 @@ python scripts/run_inference.py \
 
 Check the validation visualisations and annotation guide to identify:
 - Missed sticks (add more training examples at that camera angle)
-- Wrong class predictions (check tip colour contrast, add examples)
-- Poor angle predictions (check OBB tightness in annotations)
+- Wrong colours (refit `configs/colours.yaml`; it belongs to one stick set and camera)
+- Sticks that refine drops or shortens (check `evaluate_sticks.py` end-point errors)
 
 Use `semi_auto_label.py` to accelerate the next annotation round:
 
@@ -133,8 +166,7 @@ Use `semi_auto_label.py` to accelerate the next annotation round:
 python scripts/semi_auto_label.py \
     --model weights/best.pt \
     --input frames/new_unlabelled/ \
-    --output labels/pre_annotated/ \
-    --confidence 0.25
+    --output labels/pre_annotated/
 ```
 
 ---
@@ -142,18 +174,17 @@ python scripts/semi_auto_label.py \
 ## Troubleshooting
 
 ### "CUDA out of memory"
-Reduce `--batch` to 8 or `--imgsz` to 480.
+Reduce `batch` to 2.
 
-### Very low mAP (< 0.3) after 100 epochs
-- Check annotation quality — are OBBs tight and correctly labelled?
-- Add more diverse training data (different lighting, angles).
-- Try `yolo11m-obb.pt` (medium model) instead of small.
+### Many false or missed sticks after refine
+Re-run the `evaluate_sticks.py --conf` sweep: the threshold must match the weights.
 
 ### Alignment failures at inference
 The homography requires texture in the background (table surface).
 If the table is plain white/black, add a patterned cloth underneath.
 
 ### Judge gives many false faults
-Increase `centroid_displacement_px` in `configs/judge.yaml`.
-Run `evaluate_judge.py` on labelled before/after pairs to find
-the optimal threshold for your setup.
+Movement is still judged by comparing the refined boxes of the two photos
+(interim). `movement.centroid_displacement_px` and `movement.angle_change_deg`
+in `configs/judge.yaml` are interim thresholds; run `evaluate_judge.py` on
+labelled before/after pairs before changing them.

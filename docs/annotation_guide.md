@@ -26,15 +26,20 @@ automatically by adding a configurable thickness around each line.
 
 | Label    | Description                          | Points | Thickness |
 |----------|--------------------------------------|--------|-----------|
-| `mikado` | The special stick (spiral/decorated) | 20     | 10 px     |
-| `blue`   | Mandarin sticks (blue tips)          | 10     | 7 px      |
-| `red`    | Japanese sticks (red tips)           | 5      | 7 px      |
-| `yellow` | Chinese sticks (yellow tips)         | 2      | 7 px      |
-| `green`  | Bonzai sticks (green tips)           | 3      | 7 px      |
+| `mikado` | The special stick (spiral/decorated) | 20     | 28 px     |
+| `blue`   | Mandarin sticks (blue tips)          | 10     | 28 px     |
+| `red`    | Japanese sticks (red tips)           | 5      | 28 px     |
+| `yellow` | Chinese sticks (yellow tips)         | 2      | 28 px     |
+| `green`  | Bonzai sticks (green tips)           | 3      | 28 px     |
 
-> Thickness values are calibrated for 1280×720 resolution at ~50cm camera distance.
-> Adjust `thickness_px` in `configs/classes.yaml` if your setup differs.
-> Adjust labels to match your physical set.
+> Thickness values are for the 4624×3472 phone photos at ~50 cm camera distance
+> (a 3 mm stick is about 28 px wide). Adjust `thickness_px` in `configs/classes.yaml`
+> if your setup differs. Adjust labels to match your physical set.
+
+**The colour labels are required.** The detector is trained as a single class
+(it only proposes sticks), but `scripts/fit_colours.py` fits the colour
+references (`configs/colours.yaml`) from the labelled colours, and
+`scripts/evaluate_sticks.py` checks the colour accuracy against them.
 
 ---
 
@@ -56,8 +61,11 @@ The Mikado stick is identifiable by its decorative spiral/stripe pattern.
 Even if a stick is mostly hidden under others, annotate as much of it as you can see.
 A stick that's 60% visible is still worth annotating.
 
-### 5. Skip truly unidentifiable sticks
-If you cannot determine the class at all, skip rather than guessing.
+### 5. Never skip a stick because its colour is unclear
+The detector learns one class, "stick". A visible stick without a label teaches it
+that sticks are background. If you cannot tell the colour, choose the most likely one:
+a wrong colour only adds a little noise to the colour references
+(`scripts/fit_colours.py`), a missing stick harms detection.
 
 ---
 
@@ -66,8 +74,8 @@ If you cannot determine the class at all, skip rather than guessing.
 - **Visible portion**: Annotate tip to tip including the hidden part you can infer.
   Sticks are straight — extrapolate from the visible ends.
 - **Crossed sticks**: Annotate both sticks independently. Their polylines will overlap.
-- **Dense pile**: Do your best. It's fine to skip the innermost sticks if truly
-  impossible to separate.
+- **Dense pile**: Annotate every stick you can follow, even partly hidden. Skip only
+  sticks you cannot make out at all.
 
 ---
 
@@ -143,7 +151,7 @@ Before training, spot-check the visualised OBBs:
 
 - OBBs should be tight around each stick
 - OBBs should be oriented along the stick axis
-- Width should look right (~7–10px equivalent at your resolution)
+- Width should look right (about the stick diameter, ~28 px in the phone photos)
 - No OBBs in clearly empty areas of the image
 
 If the boxes look too wide or narrow, adjust `thickness_px` in
@@ -159,8 +167,8 @@ After training a rough model, speed up subsequent annotation rounds:
 python scripts/semi_auto_label.py \
     --model weights/best.pt \
     --input frames/new_unlabelled/ \
-    --output labels/pre_annotated/ \
-    --confidence 0.25
+    --output labels/pre_annotated/
 ```
 
-Import the pre-annotations into CVAT and correct only the errors.
+The pre-annotations are the refined, coloured sticks of the full pipeline.
+Import them into CVAT and correct only the errors.
