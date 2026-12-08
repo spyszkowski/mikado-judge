@@ -79,18 +79,24 @@ is measured directly in the pixels (see `docs/next_steps.md`).
    a fault, exactly one stick was removed and the target is not ambiguous;
    unknown colour scores 0.
 
-### Enhanced Pipeline (Phase 2 — implement after Phase 1 works)
+### Planned (agreed; details and order in `docs/next_steps.md`)
 
-7. **Hand masking**: Use MediaPipe Hands to detect and mask the
-   player's hand before running stick detection. This prevents
-   the hand from occluding sticks or being confused with sticks.
+- **Measure movement in the pixels** (milestone 2): align the two stills, find the
+  taken stick from the pixels, measure every other stick in mm. Built per camera.
+  Replaces the box comparison and `track.py`.
+- **Ground truth from Blender** (milestone 3) and **better capture** (milestone 4:
+  fixed camera, 4K, markers on the mat).
+- **Live video** (milestone 5): hand mask, movement on every frame, turn detection,
+  a pile model that persists through the game.
+- **Second camera, optional** (milestone 6): one fixed top camera stays the default;
+  a low side camera adds vertical movement and a view past the hand. A turn is a
+  fault if any camera sees a non-target stick move.
+- **Stick set profiles** (milestone 7): other lengths, colours and markings as one
+  configuration per set. Mixed lengths, mixed sets and automatic recognition of an
+  unknown set are rejected.
 
-8. **Real-time mode**: Instead of before/after snapshots, process
-   video continuously. Track sticks frame-by-frame using their
-   OBB centroids and angles. Detect movement in real time.
-
-9. **Scoring**: Track which sticks have been removed and compute
-   scores based on stick types (different colors = different points).
+Do not track sticks by box centres and angles: boxes cannot resolve the movements
+that matter (see `docs/next_steps.md`).
 
 ## Domain Knowledge: Mikado Sticks
 

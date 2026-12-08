@@ -4,6 +4,28 @@ This document lists what is left after milestone 1 and why. Each milestone has a
 evidence behind it, what to build, and how to know it works. Numbers are measured unless
 marked as an estimate.
 
+## Order of work
+
+| Milestone | What | Needs | State |
+|---|---|---|---|
+| 1 | Sticks, their ends and colour from the pixels; judge rule; training setup | | done |
+| 2 | Measure movement between two stills, built per camera | 1 | next |
+| 3 | Before/after pairs with known movement from Blender | | open, can run in parallel |
+| 4 | Capture: fixed camera, 4K, markers on the mat, more labelled data | | open, can run in parallel |
+| 5 | Live video: movement while the hand is in view | 2 | open |
+| 6 | A second camera, optional | 2, markers from 4 | agreed |
+| 7 | Stick set profiles: other lengths, colours and markings | 2 | agreed |
+
+## Which movement is caught where
+
+| What happens during the turn | Caught by |
+|---|---|
+| A stick ends up in a different place | milestone 2 (before / after) |
+| A stick wobbles and returns to the same place | milestone 5 (every frame) |
+| A stick end drops straight down | the second camera (milestone 6); from the top only away from the image centre |
+| A stick moves under the hand | partly the second camera; otherwise not observable |
+| A stick buried in the pile moves | not observable; the judge lists such sticks |
+
 ## Where the project stands (milestone 1)
 
 - **Detector**: one class ("stick"), YOLO26-OBB, full frames at 1280 px, no tiling. It only
@@ -117,6 +139,13 @@ stick moved, with a stated sensitivity and without relying on a perfect detector
 6. *Thresholds* from a recording of an untouched pile (see milestone 4), for example 1.5
    times the largest reading on untouched sticks; never from a guess.
 
+**Build it per camera.** Steps 1-4 run on the images of one camera and return a result for
+that camera: the stick that was taken, the sticks that moved, the sticks that could not be
+observed. The verdict (step 5) is taken over all cameras; with one camera nothing changes.
+A second camera (milestone 6) is then an addition, not a rewrite. Keep everything that
+depends on the stick set (length, width, markings, colours) in the configuration
+(milestone 7).
+
 **Done when.**
 - On the 11 clips the taken stick is found in every clip (check each by eye once).
 - Pairs made from two halves of one quiet segment (nothing happened) give no taken stick and
@@ -130,7 +159,8 @@ stick moved, with a stated sensitivity and without relying on a perfect detector
 See `docs/next_steps.md` in `mikado-blender`. Before/after pairs with known movements
 (0.05-2 mm, sideways / pivot / along the axis), camera shake between the frames, labels only
 for visible sticks, colours and pile shapes closer to the real ones. Interface (CSV, labels,
-meta JSON) is defined there; `scripts/evaluate_judge.py` reads the CSV.
+meta JSON) is defined there; `scripts/evaluate_judge.py` reads the CSV. The same document
+lists renders from several cameras (for milestone 6) and other stick sets (for milestone 7).
 
 ## Milestone 4: capture and real data
 
@@ -156,12 +186,101 @@ The cheapest accuracy comes from the capture, not from the network.
   it, then update it each turn instead of detecting 41 sticks again.
 - Scoring and the end of the game.
 
-## Limits that no software removes with one top camera
+## Milestone 6: a second camera (optional)
 
-- Sticks buried in the middle of the opening pile.
-- Movement hidden under the hand.
-- Purely vertical movement near the image centre.
-A second, low camera from the side reduces the last two.
+**Decision.** One fixed top camera stays the default and is enough for most faults. A second
+camera is supported as an option. A camera at the side is most useful as the second camera,
+not as the only one.
+
+**Why.** What one top camera misses, by geometry (camera 500 mm above the table):
+
+| Stick end drops straight down by | Apparent shift at 0 / 50 / 100 / 150 mm from the image centre |
+|---|---|
+| 1 mm | 0 / 0.10 / 0.20 / 0.30 mm |
+| 2 mm | 0 / 0.20 / 0.40 / 0.60 mm |
+
+It also cannot see under the hand. What tilting a camera changes (elevation = angle above the
+table, 90 deg = straight down; geometry, not measured):
+
+| Elevation | Movement towards / away from the camera | Vertical movement | Table hidden behind a stick lying 10 mm high |
+|---|---|---|---|
+| 90 deg | 100% visible | 0% | 0 mm |
+| 60 deg | 87% | 50% | 6 mm |
+| 45 deg | 71% | 71% | 10 mm |
+| 30 deg | 50% | 87% | 17 mm |
+| 20 deg | 34% | 94% | 27 mm |
+
+- As the only camera a tilted view is workable down to about 45 deg. Below that the sticks
+  hide each other too much and movement along the viewing direction is poorly resolved.
+- As the second camera a low view (20-30 deg) from the side opposite the player is best: it
+  sees vertical movement and looks past the hand.
+
+**Build.**
+1. Roles: the top camera gives the colours, the taken stick and the score. Every camera
+   measures movement in its own image (milestone 2, per camera).
+2. Combine: the turn is a fault if any camera sees a stick other than the target move. A stick
+   counts as checked if at least one camera could measure it. No precise calibration between
+   the cameras is needed for this.
+3. Time: the cameras only have to agree on the quiet moments before and after the turn. Live
+   video (milestone 5) needs them aligned to about one frame.
+4. Tilted view: today's code assumes a view from the top. It uses one pixel scale for the
+   whole image and never accepts a stick longer than 180 mm plus 8% (`refine.length_tolerance`).
+   With markers on the mat (milestone 4) the image is rectified to a virtual top view and the
+   same code runs on it. Movement is compared within one camera, so the height of a stick in
+   the pile does not disturb it.
+5. The detector needs training images from the tilted view; Blender renders the same scene
+   from several cameras.
+6. Later, not needed for the verdict: name the same stick in both cameras (which stick
+   moved).
+
+**Done when.**
+- Synthetic pairs rendered from two cameras: a stick end that drops by 1-2 mm near the image
+  centre is missed by the top camera alone and caught with the second camera; the false-fault
+  rate on legal turns does not rise.
+- A real recording with two cameras runs through the same script with a list of cameras.
+
+## Milestone 7: stick set profiles
+
+**Decision.** Other sticks are supported as a configuration per set (a profile), chosen once
+per game. Automatic recognition of an unknown set is not a goal.
+
+| Variation | Decision | Reason |
+|---|---|---|
+| Other length, width or tip length, one size per set | support | already configuration (`sticks.*` in `configs/judge.yaml`) |
+| Other tip colours, same marking style | support | label 20-30 photos of the set and refit with `scripts/fit_colours.py` |
+| Other marking styles: rings, bands, spiral | support | needs a colour profile along the stick; the Mikado stick of the present set needs it anyway |
+| Very different sticks: plastic, fully coloured, much thicker | support by retraining | the detector has only seen one wooden set; Blender can produce training data for a set |
+| Mixed lengths in one game | reject | the known length gives the pixel scale and places hidden ends |
+| Two sets mixed in one game | reject | ambiguous colours, little benefit |
+| Recognising an unknown set automatically | reject | large effort, less reliable than choosing a profile |
+
+Movement measurement does not depend on the set: it follows edges.
+
+**A set must meet these conditions.**
+- All sticks have the same length and are straight and rigid.
+- The mat colour differs clearly from every stick colour, the stick body included.
+- The markings are large enough for the camera. Rings of 1-2 mm need 4K; they do not work
+  at 720p.
+
+**Build.**
+1. One profile file per set: dimensions, classes and points, marking references, and
+   optionally its own detector weights. `configs/classes.yaml`, `configs/colours.yaml` and the
+   `sticks` section of `configs/judge.yaml` move into it.
+2. Colour profile: describe a stick by its colours along its length (a sequence of bands), not
+   by one tip colour. A solid tip is the simplest case. First use: the Mikado stick.
+3. `scripts/fit_colours.py` fits the references of a profile from labelled photos and reports
+   the leave-one-image-out accuracy.
+4. `scripts/evaluate_sticks.py` decides whether the detector must be retrained for a set.
+
+**Done when.**
+- The Mikado stick of the present set is recognised.
+- A second real set runs with a new profile and without code changes; its stick-level table
+  is reported.
+
+## Limits that remain
+
+- Sticks buried in the middle of the opening pile cannot be checked by any camera.
+- Movement fully hidden under the hand cannot be checked.
 
 ## Open questions
 
