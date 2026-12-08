@@ -93,6 +93,25 @@ takes one stick, pile at rest.
 - Noise between still frames is about 1 grey level after averaging 20 frames.
 - The old weights (v2) on a still of the real pile: 24 boxes for about 27 sticks, several
   boxes lie across neighbouring sticks, some sticks are missed.
+- The picture area of the clips is 1280x536 px; the rest of the 720 lines is black.
+
+## Evidence on stick shape and lens (photos)
+
+Measured on 380 sticks with a long stretch that no other stick crosses:
+
+- **Sticks are not straight in the image.** The middle of a stick lies 0.27 mm (median) off
+  the straight line through its ends; 90% are below 0.73 mm, the largest is 1.8 mm. A stick is
+  3 mm wide.
+- **The cause is the sticks, not the lens.** Lens distortion bends a stick more the farther
+  its line passes from the image centre. That explains about 3% of the curvature; sticks near
+  the centre bow as much as sticks far from it (2.6 px against 2.4 px).
+- Rough size of the lens distortion of the photo camera: about 1.4% at the extreme corner
+  (weak fit, an order of magnitude).
+- On the video only 2 isolated sticks could be measured (bow 0.2-0.4 mm): too few to judge
+  that lens.
+- Consequences: movement measurement is not affected, because a stick is compared with
+  itself. A lens calibration is not needed for one top camera with the main lens. The centre
+  line of a stick should be allowed to curve a little (milestone 2, step 4).
 
 ## Milestone 2: measure movement in the pixels
 
@@ -125,6 +144,9 @@ stick moved, with a stated sensitivity and without relying on a perfect detector
    two ends and at the paint edges. Report displacement in mm, its standard error, and the
    ratio (significance). Evaluate only inside the observed stretch; never extrapolate to the
    hidden part. A stick without a clean stretch is "not observable".
+   Follow the stick along a gentle curve (a quadratic centre line, also in `refine.py`)
+   instead of a straight line, so that the sampling stays centred on bent sticks. This is a
+   small gain: it matters for the roughly 10% of sticks that bow by more than 0.7 mm.
 5. *Verdict*:
 
    | Sticks that left their place | Other sticks that moved | Verdict |
@@ -164,17 +186,31 @@ lists renders from several cameras (for milestone 6) and other stick sets (for m
 
 ## Milestone 4: capture and real data
 
-The cheapest accuracy comes from the capture, not from the network.
-1. **Fix the camera** (arm or tripod over the table) and lock focus, exposure and white
-   balance. This removes drift and parallax and is required for thresholds below about 0.2 mm.
-2. **Record 4K** (about 6 px/mm for a 35 cm field) instead of 720p.
-3. **Record 20 s of an untouched pile.** This single recording sets every threshold.
-4. **Print markers on the mat** (AprilTag or ChArUco in the corners): scale in mm and an
+The cheapest accuracy comes from the capture, not from the network. The phone does not have
+to be new: the photos used so far come from an older phone and give 9.9 px/mm, a stick/mat
+contrast of 143 grey levels and a noise of 2.4. How the camera is used matters more than its
+model.
+
+1. **Fix the camera** (arm or tripod over the table). This removes drift and parallax and is
+   required for thresholds below about 0.2 mm.
+2. **Use the most pixels the camera has.** The still photos give 9.9 px/mm; the video clips
+   give about 2 px/mm. For milestone 2 a still photo before and after each turn is better
+   than such video. For video record 4K (about 6 px/mm on a 35 cm field), at least 1080p,
+   with the full picture and no crop.
+3. **Camera settings.** Main lens (1x), not the ultra-wide. Zoom, focus, exposure and white
+   balance fixed. Video stabilisation off: it warps every frame differently.
+4. **Record 20 s of an untouched pile.** This single recording sets every threshold.
+5. **Print markers on the mat** (AprilTag or ChArUco in the corners): scale in mm and an
    alignment reference that does not depend on the sticks. Keep the mat plain, saturated and
    matt; wrinkles and sheen cost accuracy.
-5. **Label stills from the video** (30-50 frames, including full piles of 41 sticks and the
-   Mikado stick) and retrain. Today's labels stop at 16 sticks.
-6. **Label turns**: for 30-50 clips note which stick was taken and whether another stick
+6. **Calibrate the lens once per camera, only where it pays**: a wide-angle lens, or the
+   second / tilted camera of milestone 6. Take 10-15 pictures of a printed ChArUco board,
+   let OpenCV compute the lens parameters, store them in a camera profile and undistort
+   every frame on load. The calibration belongs to one lens, zoom and mode (photo or video).
+   One fixed top camera with the main lens does not need it (see the evidence above).
+7. **Label stills** (30-50 frames, including full piles of 41 sticks and the Mikado stick)
+   and retrain. Today's labels stop at 16 sticks.
+8. **Label turns**: for 30-50 turns note which stick was taken and whether another stick
    moved. This is the only real test of the whole judge.
 
 ## Milestone 5: live video
@@ -227,7 +263,8 @@ table, 90 deg = straight down; geometry, not measured):
    whole image and never accepts a stick longer than 180 mm plus 8% (`refine.length_tolerance`).
    With markers on the mat (milestone 4) the image is rectified to a virtual top view and the
    same code runs on it. Movement is compared within one camera, so the height of a stick in
-   the pile does not disturb it.
+   the pile does not disturb it. Calibrate the lens of that camera first (milestone 4,
+   step 6): a rectified image is wrong by whatever lens distortion is left in it.
 5. The detector needs training images from the tilted view; Blender renders the same scene
    from several cameras.
 6. Later, not needed for the verdict: name the same stick in both cameras (which stick
@@ -257,7 +294,8 @@ per game. Automatic recognition of an unknown set is not a goal.
 Movement measurement does not depend on the set: it follows edges.
 
 **A set must meet these conditions.**
-- All sticks have the same length and are straight and rigid.
+- All sticks have the same length and are rigid. A small bow is fine (the present set bows
+  up to 1.8 mm over 180 mm); more than about one stick width is not.
 - The mat colour differs clearly from every stick colour, the stick body included.
 - The markings are large enough for the camera. Rings of 1-2 mm need 4K; they do not work
   at 720p.
