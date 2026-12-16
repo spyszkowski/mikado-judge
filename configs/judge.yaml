@@ -97,3 +97,108 @@ colour:
   crossing_margin_mm: 0.3        # samples closer than half a stick width + this to another stick are not used
   min_window_fraction: 0.5       # a tip window needs this share of free samples to be used
   min_std: 1.0                   # floor for the per-class spread (Lab units)
+
+# ---------------------------------------------------------------------------
+# Pixel-based turn judge (mikado.stills, align_stills, mikado.change, mikado.turn;
+# scripts/judge_video.py). NEW: values below come from 11 clips of ONE hand-held
+# phone (1280x720, about 2 px/mm); re-check them for another camera.
+# ---------------------------------------------------------------------------
+
+# Stills from a clip: average of quiet, hand-free frames before and after the hand.
+stills:
+  analysis_width: 320            # motion test on a copy this wide (px)
+  quiet_percentile: 99.5         # motion = this percentile of |grey difference| of consecutive frames
+  quiet_level: 12.0              # ... a frame is quiet below this (grey levels); at rest the clips give 3-10, a hand 15-95
+  max_frames: 15                 # frames averaged per still (noise about 1 grey level)
+  min_frames: 4                  # fewer quiet hand-free frames: no still
+  guard_frames: 2                # frames next to the hand that are dropped (shadow, settling)
+  hand_width: 640                # hand test on a copy this wide (px)
+  assumed_px_per_mm: 2.0         # camera scale used by the hand test only (order of magnitude is enough)
+  hand_min_radius_mm: 16.0       # a hand: a non-mat region with an inscribed disc of this radius;
+                                 #   hand-free frames of the clips: at most 13 mm (dense pile), hand: 16-120 mm
+  hand_mat_projection: 0.5       # non-mat pixels on the mat side of white (dark / saturated mat) are not "hand"
+
+# Sub-pixel alignment of the after-still onto the before-still (ECC).
+fine_alignment:
+  ecc_iterations: 200
+  ecc_epsilon: 1.0e-7
+  ecc_gauss_size: 5              # ECC pre-smoothing (px, odd)
+  ecc_levels: 3                  # coarse-to-fine pyramid levels (factor 2)
+  phase_blur_px: 1.5             # smoothing of the gradient images used for the phase-correlation start
+  border_margin_px: 4            # pixels at the picture border (after warping) that are not used
+  change_level: 25.0             # grey difference above which a pixel "really changed" (left out of the correlation)
+  change_dilate_px: 5            #   ... grown by this many pixels
+  min_correlation: 0.95          # below this (unchanged valid pixels) the turn is not judged; the clips give 0.993-0.999
+  max_homography_px: 30.0        # the robust refinement may move a picture corner at most this far from the rigid fit
+  stick_region_px: 8             # the robust refinement uses this neighbourhood of the non-mat pixels ...
+  min_stick_fraction: 0.01       #   ... and only when it covers at least this share of the picture
+  # Robust refinement (Tukey-weighted Lucas-Kanade): follows the majority of the sticks, so a
+  # stick that moved cannot pull the warp. "similarity" = shift + rotation + zoom; "affine" or
+  # "homography" have more freedom and can bend the picture around a lone stick that moved
+  # (on clip 100954 a homography hides a 1.3 mm shift that affine and similarity both show).
+  robust_model: similarity
+  robust_levels: 1               # pyramid levels (1 = full resolution only; coarse levels latched onto a lone stick)
+  robust_iterations: 30
+  robust_tukey: 4.685            # Tukey constant (95% efficiency)
+  robust_sigma_grey: 3.0         # residual scale (grey levels) at full resolution: noise about 1 + interpolation
+  robust_edge_gradient: 6.0      # coarse levels: residual scale from pixels with at least this gradient
+  robust_blur_px: 1.0            # smoothing of both stills inside the refinement
+  robust_max_pixels: 60000       # pixels used (subsampled evenly)
+  robust_max_condition: 1.0e+8   # a worse conditioned system is not solved (too few sticks)
+  robust_stop_px: 0.002          # stop when the shift update is below this
+  exposure_iterations: 3         # robust per-channel gain/offset fit (exposure differs between stills)
+  exposure_outlier_sigma: 3.0
+  letterbox_level: 16            # rows/columns darker than this are letterbox bars
+
+# What changed between the aligned stills.
+change:
+  fallback_px_per_mm: 2.0        # camera scale used when no stick gives the scale (reported as "fallback")
+  open_px: 1                     # opening of the "stick before, mat after" mask (px, removes speckles) ...
+  sliver_width: 0.6              #   ... at least a disc this many stick widths wide: slivers of shifted sticks go
+  min_piece_mm: 8.0              # vanished pieces shorter than this are ignored
+  max_piece_width: 4.0           # ... and wider than this many stick widths (blobs)
+  # A region too long or wide for one stick (a neighbour slid into the place of the taken one):
+  # subtract the stick area that appeared on a parallel line within net_band_mm; a net loss of
+  # net_min_width .. net_max_width stick widths over the region is one taken stick (approximate line).
+  net_angle_deg: 5.0
+  net_band_mm: 30.0
+  net_min_width: 0.6
+  net_max_width: 1.6
+  join_angle_deg: 3.0            # pieces on one line: angle within this ...
+  join_offset_mm: 1.5            #   ... and both ends within this distance of the line
+  taken_min_width: 0.6           # a taken stick is 0.6 .. 3.0 stick widths wide on average (narrower: a sliver
+  taken_max_width: 3.0           #   of a stick that shifted; wider allowed for the shadow of a raised stick)
+  taken_min_length: 0.3          # ... at least this share of a stick long
+  length_tolerance: 0.08         # ... and at most length_mm * (1 + this) long
+  clean_end_probe_mm: 3.0        # an end is clean when the before-still is valid mat up to this far beyond it
+  scale_min_aspect: 30.0         # isolated stick for the scale: length / mean width at least this ...
+  scale_min_fill: 0.6            #   ... filling its rotated box at least this much (straight, no branch)
+  scale_min_sticks: 1            # sticks needed for a scale estimate
+  scale_width_range: [0.6, 1.5]  # a scale stick is this many times as wide as a stick of its length would be
+  scale_length_slack: 1.5        # first pass with the fallback scale allows candidates this much longer
+  smooth_px: 1.0                 # Gaussian smoothing before the normal flow (px; widens the linear range)
+  min_gradient: 6.0              # pixel floor: edge gradient (grey levels / px) below which no reading is taken
+  edge_margin_mm: 1.0            # readings within this distance of a stick (before or after)
+  footprint_margin_mm: 1.5       # readings this far around the taken sticks are not used
+  # Movement threshold. Rule: 1.5 times the largest reading of the null check
+  # (scripts/judge_video.py --null-check: the two halves of every quiet hand-free segment of
+  # >= 16 frames, nothing moved). Measured on the 11 clips (14 pairs, all "unfinished"):
+  # largest reading 1.354 px (clip 100858, end segment) = 0.691 mm at the game scale 1.959 px/mm
+  # -> 1.5 * 0.691 = 1.04 mm. Legal-looking turns of the game read 0.17-0.56 mm.
+  threshold_mm: 1.04
+  min_segment_mm: 8.0            # a moved segment is at least this long (noise speckles are shorter)
+  segment_join_px: 2             # pixels above the threshold this close are one segment
+
+# Verdict and colour of the taken stick.
+turn:
+  classes: configs/classes.yaml  # points per colour (path relative to the repo root)
+  min_colour_confidence: 0.3     # show a colour (and points) only above this classifier margin ...
+  max_colour_distance: 3.0       #   ... and within this normalised distance of the class centre
+  # "unclear" instead of "fault" when the evidence is doubtful (see mikado.turn):
+  fov_deg: 65.0                  # horizontal field of view of the camera (focal length for the tilt allowance)
+  min_confirmed_length_mm: 20.0  # confirmed movement shorter than this in total ...
+  strong_factor: 1.5             #   ... and nowhere above this many times the threshold is weak evidence
+  merge_angle_deg: 5.0           # moved segments within this angle ...
+  merge_offset_mm: 4.0           #   ... and this distance of one line are one moved stick
+  saturation_mm: 2.0             # the edge measurement saturates above about this (synthetic: 3 mm reads 1.9):
+                                 #   larger readings are reported as "at least"

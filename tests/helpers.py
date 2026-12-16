@@ -144,3 +144,85 @@ def perturb(stick: SceneStick, shorten: float = 0.0, rotate_deg: float = 0.0,
     c = c + n * shift_px
     return Stick.from_line(c - u * half, c + u * half, STICK_WIDTH_MM * px_per_mm,
                            class_id=class_id, confidence=confidence, class_name=class_name)
+
+
+# ---------------------------------------------------------------------------
+# Stills of a turn for the pixel-based judge: camera motion, exposure, a hand.
+# ---------------------------------------------------------------------------
+
+import cv2  # noqa: E402
+
+VIDEO_PX_PER_MM = 2.0                  # scale of the real clips
+SKIN_BGR = (120.0, 150.0, 205.0)
+
+
+def camera_matrix(shift: tuple[float, float] = (0.0, 0.0), angle_deg: float = 0.0,
+                  centre: tuple[float, float] = (450.0, 280.0)) -> np.ndarray:
+    """3x3 map from scene to image: rotation about ``centre`` then a shift."""
+    m = np.vstack([cv2.getRotationMatrix2D(centre, angle_deg, 1.0), [0.0, 0.0, 1.0]])
+    m[:2, 2] += shift
+    return m
+
+
+def render_still(
+    sticks: list[SceneStick],
+    camera: np.ndarray | None = None,
+    height: int = 560,
+    width: int = 900,
+    px_per_mm: float = VIDEO_PX_PER_MM,
+    noise: float = 1.0,
+    seed: int = 0,
+    mat_seed: int = 7,
+    gain: float = 1.0,
+    offset: float = 0.0,
+    shading: tuple[float, float, float, float] | None = None,
+    hand: tuple[float, float, float] | None = None,
+) -> np.ndarray:
+    """A float32 still (like an average of frames) of ``sticks`` on the mat.
+
+    ``camera`` (3x3, scene -> image) moves the whole picture like a hand-held
+    phone; ``gain``/``offset`` change the exposure; ``shading = (x, y, sigma_px,
+    amplitude)`` adds a local brightness bump on the picture (cloth shading);
+    ``hand = (x, y, radius_px)`` draws a skin-coloured disc (a hand).
+    The mat is the same for every ``mat_seed``; the noise depends on ``seed``.
+    """
+    img = render_scene(sticks, height, width, px_per_mm, noise=0.0, seed=mat_seed).astype(np.float32)
+    if camera is not None:
+        img = cv2.warpPerspective(img, np.asarray(camera, np.float64), (width, height), flags=cv2.INTER_CUBIC,
+                                  borderMode=cv2.BORDER_REFLECT)
+    if shading is not None:
+        x, y, sigma, amplitude = shading
+        yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+        img += (amplitude * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)))[..., None]
+    if hand is not None:
+        x, y, r = hand
+        cv2.circle(img, (int(x), int(y)), int(r), SKIN_BGR, -1, cv2.LINE_AA)
+    img = img * gain + offset
+    img += np.random.default_rng(seed).normal(0.0, noise, img.shape).astype(np.float32)
+    return np.clip(img, 0, 255).astype(np.float32)
+
+
+def tilt_matrix(tilt_x_deg: float, tilt_y_deg: float, focal_px: float,
+                centre: tuple[float, float] = (450.0, 280.0)) -> np.ndarray:
+    """3x3 homography of a camera that turns about its own centre (a tilt of the phone):
+    ``K R K^-1`` with focal length ``focal_px``; the picture centre moves by about
+    ``focal_px * angle`` and the outer parts by more."""
+    ax, ay = np.radians(tilt_x_deg), np.radians(tilt_y_deg)
+    rx = np.array([[1, 0, 0], [0, np.cos(ax), -np.sin(ax)], [0, np.sin(ax), np.cos(ax)]])
+    ry = np.array([[np.cos(ay), 0, np.sin(ay)], [0, 1, 0], [-np.sin(ay), 0, np.cos(ay)]])
+    k = np.array([[focal_px, 0, centre[0]], [0, focal_px, centre[1]], [0, 0, 1.0]])
+    return k @ ry @ rx @ np.linalg.inv(k)
+
+
+def shifted(stick: SceneStick, mm: float, px_per_mm: float = VIDEO_PX_PER_MM) -> SceneStick:
+    """The stick moved sideways (perpendicular to its axis) by ``mm``."""
+    u = stick.p2 - stick.p1
+    n = np.array([-u[1], u[0]]) / np.linalg.norm(u)
+    return SceneStick(stick.p1 + n * mm * px_per_mm, stick.p2 + n * mm * px_per_mm, stick.colour)
+
+
+def distance_to_line(point: np.ndarray, p1: np.ndarray, p2: np.ndarray) -> float:
+    """Distance of ``point`` from the infinite line through ``p1`` and ``p2``."""
+    u = (p2 - p1) / np.linalg.norm(p2 - p1)
+    d = np.asarray(point, float) - p1
+    return float(abs(d[0] * u[1] - d[1] * u[0]))
