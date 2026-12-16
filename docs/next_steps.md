@@ -9,7 +9,7 @@ marked as an estimate.
 | Milestone | What | Needs | State |
 |---|---|---|---|
 | 1 | Sticks, their ends and colour from the pixels; judge rule; training setup | | done |
-| 2 | Measure movement between two stills, built per camera | 1 | next |
+| 2 | Measure movement between two stills, built per camera | 1 | first part done (see below), rest next |
 | 3 | Before/after pairs with known movement from Blender | | open, can run in parallel |
 | 4 | Capture: fixed camera, 4K, markers on the mat, more labelled data | | open, can run in parallel |
 | 5 | Live video: movement while the hand is in view | 2 | open |
@@ -117,6 +117,59 @@ Measured on 380 sticks with a long stretch that no other stick crosses:
 
 **Goal.** Decide a turn from two still frames: which stick was taken, and whether any other
 stick moved, with a stated sensitivity and without relying on a perfect detector.
+
+### First part: done (`scripts/judge_video.py`)
+
+A judge that needs no detector: stills from a clip (`stills.py`), sub-pixel alignment
+(`align.align_stills`), the taken stick from "stick before, mat after" and the movement of
+the other sticks from the brightness change at their edges (`change.py`), verdict
+(`turn.py`). Five outcomes: ok, fault, unclear, unfinished, not judged. See the README.
+
+Measured on the 11 real clips (hand-held phone, about 2 px/mm):
+
+| Turn | Clip | Camera shift | Result |
+|---|---|---|---|
+| 1 | 100858 | 4.9 px | fault: 2 sticks left their place, 9 sticks moved, up to 4.2 mm |
+| 2 | 100909 | 1.9 px | fault: 8 sticks moved, at least 2.0 mm |
+| 3 | 100917 | 0.6 px | fault: 5 sticks moved, at least 2.3 mm |
+| 4 | 100924 | 0.9 px | ok: largest reading on other sticks 0.37 mm |
+| 5 | 100932 | 0.4 px | fault: the neighbour of the taken stick slid into its place, at least 2.4 mm |
+| 6 | 100939 | 2.8 px | ok: largest reading 0.23 mm |
+| 7 | 100946 | 4.7 px | ok: largest reading 0.55 mm |
+| 8 | 100954 | 22.7 px | unclear: 1.4 mm on one stick, but a tilt of the camera could explain 1.1 mm |
+| 9 | 100959 | 7.5 px | ok: largest reading 0.17 mm |
+| 10 | 101008 | 2.4 px | unclear: 1.2 mm along only 10 mm of one stick |
+| | 142552 | 9.1 px | ok: largest reading 0.48 mm |
+
+- Alignment correlation 0.993-0.999 on every turn.
+- Still against still (14 pairs from quiet segments, nothing happened): nothing taken,
+  nothing moved; largest reading 0.68 mm. The movement threshold is 1.5 times that: 1.04 mm.
+- Synthetic checks: a push of 0.25 / 0.5 / 1 / 2 mm reads 0.26 / 0.55 / 1.0-1.1 / 2.0 mm.
+
+What these numbers are not:
+- There is no ground truth for the clips. The verdicts agree with what a person sees in the
+  aligned difference images; nobody measured the sticks.
+- The thresholds and the two "unclear" rules were set on these same 11 clips of one camera.
+- The threshold is about 1 mm, not the 0.2-0.3 mm estimated above. The quiet segments of a
+  hand-held video are not quiet enough; one of them may still have been settling.
+
+Known limits of this first part:
+- The edge measurement saturates near 2 mm (a 3 mm push reads 1.9 mm); larger movements are
+  reported as "at least". The verdict is still a fault.
+- Movement of a stick along its own axis shows only at its ends and is missed.
+- With a hand-held camera a tilt cannot be told from the movement of a lone stick near the
+  picture edge: such turns come out "unclear". The allowance assumes a 65 deg field of view
+  (`turn.fov_deg`). A fixed camera removes this case.
+- If a neighbour slides exactly into the place of the taken stick, the pixels equal a legal
+  turn in which the other stick was taken. Only the tip colours could tell.
+- Colour on this video: the classifier's first choice looks right in most tip crops, but its
+  confidence is low; below the floor the stick is "unknown" and scores 0.
+
+### Second part: still to do
+
+The per-stick measurement described below (profiles across each stick, standard error,
+significance), which should bring the threshold well under 1 mm on a fixed camera; the
+per-camera structure; "not observable" lists; removal of `track.py` and the box comparison.
 
 **Why this works** (measured on the photos, and simulated; the simulation is idealised):
 - On the photos the axis of a stick can be located to about 5 um over a clean 30 mm stretch

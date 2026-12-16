@@ -56,6 +56,61 @@ after photo ──┘
 observations (centre shift in pixels, angle change). This is a stop-gap; direct pixel
 measurement of movement is planned (see `docs/next_steps.md`).
 
+## Judge a recorded turn (pixel path, new)
+
+A second judge that works on the pixels of recorded clips, without the detector:
+
+```bash
+PYTHONPATH=src:. python scripts/judge_video.py recordings/VID_*.mp4 --output runs/game \
+    [--reel runs/reel.mp4] [--slides runs/slides] [--reel-turns 2,4,5] [--px-per-mm 1.96]
+PYTHONPATH=src:. python scripts/judge_video.py recordings/VID_*.mp4 --output runs/null --null-check
+```
+
+The clips are the turns of one game, in playing order. Per clip:
+
+1. **Stills** (`mikado.stills`): the average of the quiet, hand-free frames before the hand
+   enters and after it leaves. If the hand is in view from the first frame, the after-still
+   of the previous clip is the before-still.
+2. **Alignment** (`mikado.align.align_stills`): phase correlation, rigid ECC, then a robust
+   (Tukey-weighted) similarity fit on the sticks, so that a stick that moved cannot pull the
+   alignment; exposure matched. Correlation below `fine_alignment.min_correlation`: not judged.
+3. **Change** (`mikado.change`): the taken stick is the region that was stick before and is mat
+   after (pieces on one line are joined); movement of the other sticks is the brightness change
+   at their edges divided by the edge gradient, in mm, grouped into segments along the sticks.
+   When a neighbour slid into the place of the taken stick, the region is too wide for one
+   stick; then the stick area that appeared next to it is subtracted, and a net loss of about
+   one stick counts as one taken stick (its line is approximate).
+4. **Verdict** (`mikado.turn.judge_stills`): segments on one line are merged into one moved
+   stick. Five statuses:
+
+   | Status | Banner | Meaning | Points |
+   |---|---|---|---|
+   | `ok` | OK +N (green) | one stick taken, nothing else moved | colour points if the colour reading is confident, else 0 |
+   | `fault` | FAULT (red) | another stick moved clearly, or two or more sticks left their place | 0 |
+   | `unclear` | CHECK (amber) | something may have moved, but the evidence is not enough; a person should look | 0, not counted as a fault |
+   | `unfinished` | NOT FINISHED | nothing was taken and nothing moved | 0 |
+   | `not_judged` | NOT JUDGED (grey) | a still is missing, a hand is in a still, or the alignment is bad | 0 |
+
+   "Unclear" has two causes. (a) The camera moved: a hand-held phone also tilts, and a tilt
+   leaves a residual of about `shift_px * (r / focal_px)^2` at distance `r` from the picture
+   centre (`focal_px` from `turn.fov_deg`). This allowance is subtracted from each moved stick;
+   if what is left is below `change.threshold_mm`, the movement is not confirmed. (b) Weak
+   evidence: the confirmed movement covers less than `turn.min_confirmed_length_mm` of stick and
+   none of it is above `turn.strong_factor` times the threshold. Readings above about
+   `turn.saturation_mm` are lower bounds ("at least").
+
+Output: `turn_NN.png` (before with the taken stick in green, after with each moved stick in red,
+or amber when not confirmed, with its size in mm, verdict banner), `turn_NN.json`, `summary.md` / `summary.json` (one row
+per turn), `overview.jpg`, `tips.jpg` (both tips of every taken stick with the colour reading,
+for checking by eye), with `--reel` a demo video (opening card, clip, verdict card per turn,
+closing table) and with `--slides` one 1920x1080 verdict card per turn plus `turn_table.png`. `--null-check` compares the two halves of
+every quiet segment (nothing happened) and prints the largest displacement reading; the movement
+threshold `change.threshold_mm` is 1.5 times that reading.
+
+This path is new. Its thresholds come from 11 clips of one hand-held phone (720p, about
+2 px/mm); check them (`--null-check`) for another camera. Colour on these clips is unreliable
+(the references come from the photo camera).
+
 ## Data and training workflow
 
 ```
@@ -68,7 +123,8 @@ Videos → extract_frames.py → annotate tip-to-tip lines in CVAT → lines_to_
 
 ```
 configs/          YAML configuration (classes, judge settings, colour references, dataset paths)
-src/mikado/       Core library (detect, mat, refine, colour, pipeline, align, track, judge, game, visualize, utils)
+src/mikado/       Core library (detect, mat, refine, colour, pipeline, align, track, judge, game, visualize, utils;
+                  pixel path: stills, change, turn)
 scripts/          CLI scripts for data preparation, evaluation and inference
 notebooks/        Google Colab training, evaluation and debug notebooks
 tests/            pytest unit tests (synthetic images, no data needed)
@@ -91,6 +147,7 @@ docs/             Annotation and training guides
 | `semi_auto_label.py` | Generate pre-annotations for CVAT from the observer |
 | `evaluate_judge.py` | Evaluate judge accuracy on labelled before/after pairs (CSV) |
 | `demo.py` | Demo: image pair or live camera |
+| `judge_video.py` | Judge recorded turns from the pixels; summary, pictures, demo reel, `--null-check` |
 
 ## Running Tests
 
