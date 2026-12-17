@@ -15,11 +15,24 @@ Not modelled: cast shadows, video compression, camera shake, rolling shutter, a 
 frame, lens distortion. Results are an upper bound on what real images allow.
 
 Results of the three shipped runs (seed 3):
-  a) 3.6 px/mm, 25 sticks: 92% of sticks measurable, median detectable sideways move 49 um,
-     90% of sticks <= 114 um, 0 false flags in 960 readings of untouched sticks.
-  b) 3.6 px/mm, 41 sticks: 76% measurable, median 80 um, 90% <= 186 um, 0 / 1600 false flags.
-  c) 6.7 px/mm, 41 sticks: 93% measurable, median 35 um, 90% <= 81 um, 0 / 960 false flags.
-  Every missed move of 0.2 mm or more was a stick without a stretch free of crossings.
+  a) 3.6 px/mm, 25 sticks: 92% of sticks measurable, 0 false flags in 960 readings of
+     untouched sticks; threshold times fitted error: median 49 um, 90% of sticks <= 114 um.
+  b) 3.6 px/mm, 41 sticks: 76% measurable, 0 / 1600 false flags; median 80 um, 90% <= 186 um.
+  c) 6.7 px/mm, 41 sticks: 93% measurable, 0 / 960 false flags; median 35 um, 90% <= 81 um.
+
+How to read these numbers (corrected after an independent review, see docs/reviews/):
+  * The micrometre figures are the decision threshold times the fitted error on untouched
+    sticks. They are NOT measured detection limits. Measured detection in run b at 0.2 mm:
+    10 of 15 sideways, 9 of 15 pivot, 11 of 15 along the axis.
+  * Sideways pushes of 0.2 mm or more were missed only on sticks with no stretch free of
+    crossings. Pivots and slides along the axis were also missed on sticks with 18-32 mm of
+    free stretch: a stretch near the pivot says little about the far end.
+  * The simulation knows the true geometry and identity of every stick and has no alignment
+    step. It tests the measurement of a known stretch, not the judge.
+  * Iterating the Lucas-Kanade step alone does not reach shifts larger than a stick is wide:
+    a 4 mm push at 2 px/mm reads about 2 mm with a high score. The package (measure.py)
+    searches over whole-pixel shifts first.
+  * The ratio displacement / fitted error is a score, not a calibrated significance.
 
 Run:  python docs/prototypes/edge_measurement_sim.py a|b|c      (needs numpy, scipy, opencv)
 """

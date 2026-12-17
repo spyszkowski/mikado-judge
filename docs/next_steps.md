@@ -1,385 +1,283 @@
-# Next steps
+# Status and next steps
 
-This document lists what is left after milestone 1 and why. Each milestone has a goal, the
-evidence behind it, what to build, and how to know it works. Numbers are measured unless
-marked as an estimate.
+What exists, how well it is verified, what an independent review found, and what to do next.
+Numbers are measured unless marked as an estimate. Where a number is weak, the text says so.
 
-## Order of work
+## Status
 
-| Milestone | What | Needs | State |
-|---|---|---|---|
-| 1 | Sticks, their ends and colour from the pixels; judge rule; training setup | | done |
-| 2 | Measure movement between two stills, built per camera | 1 | first part done (see below), rest next |
-| 3 | Before/after pairs with known movement from Blender | | open, can run in parallel |
-| 4 | Capture: fixed camera, 4K, markers on the mat, more labelled data | | open, can run in parallel |
-| 5 | Live video: movement while the hand is in view | 2 | open |
-| 6 | A second camera, optional | 2, markers from 4 | agreed |
-| 7 | Stick set profiles: other lengths, colours and markings | 2 | agreed |
+| Part | State | How it was checked |
+|---|---|---|
+| Sticks, their ends and colour from photos (`mat.py`, `refine.py`, `colour.py`) | done | 14 labelled validation photos, numbers below |
+| Detector: one class, YOLO26-OBB, full frames | done | one training run on a laptop GPU; repeat on Colab |
+| Judge for a recorded turn (`scripts/judge_video.py`, `stills.py`, `align.py`, `change.py`, `measure.py`, `turn.py`) | works on the 11 clips; corrected after the review | synthetic tests with known movement; 11 real clips without ground truth |
+| Judge in a full pile of 41 sticks | not reliable | simulated: the taken stick is found in 13 of 30 legal turns |
+| Thresholds | heuristic | 14 quiet pairs of one hand-held recording |
+| Ground truth for faults | missing | |
 
-## Which movement is caught where
+## Order of work (changed by the review)
 
-| What happens during the turn | Caught by |
-|---|---|
-| A stick ends up in a different place | milestone 2 (before / after) |
-| A stick wobbles and returns to the same place | milestone 5 (every frame) |
-| A stick end drops straight down | the second camera (milestone 6); from the top only away from the image centre |
-| A stick moves under the hand | partly the second camera; otherwise not observable |
-| A stick buried in the pile moves | not observable; the judge lists such sticks |
+| Order | Step | Why now |
+|---|---|---|
+| 1 | Milestone 4: fixed camera, independent reference on the mat, held-out recordings | every further number depends on it; cheapest gain |
+| 2 | Milestone 3: a benchmark with known movement (physical rig, legal turns, Blender pairs) | thresholds and claims need ground truth; nothing can be tuned honestly without it |
+| 3 | Milestone 2b: find the taken stick in dense piles | half of the legal turns in a full pile get no verdict today |
+| 4 | Milestone 2c: measure every eligible stretch, movement along the stick, validated uncertainty | completes the measurement |
+| 5 | Milestone 5: live video | movement that returns to its place |
+| 6 | Milestone 6: second camera (agreed) | vertical movement, view past the hand |
+| 7 | Milestone 7: stick set profiles (agreed) | other sets, the Mikado stick |
 
-## Where the project stands (milestone 1)
+## Independent review (17 December)
 
-- **Detector**: one class ("stick"), YOLO26-OBB, full frames at 1280 px, no tiling. It only
-  proposes sticks.
-- **Pixels decide geometry and colour**: `mat.py` separates sticks from the mat, `refine.py`
-  snaps each proposal to its stick, finds the real ends, drops false boxes and duplicates,
-  and estimates the pixel scale from the known stick length (180 mm). `colour.py` reads the
-  colour from the painted tips.
-- **Judge**: still compares two observations (before / after). The target is now the stick
-  that disappeared. This judge is interim: see milestone 2.
-- **Evaluation**: `scripts/evaluate_sticks.py` reports sticks found, false sticks, end-point
-  error in mm and colour accuracy. Use it instead of mAP to decide whether a model is good.
+A second model (Astra 6.3) reviewed the committed code, the plans and the demo results,
+read-only. Full text: `docs/reviews/2026-12-17_independent_review.md`.
+Its verdict: the architecture is right (the network proposes, the pixels measure), but the
+judge was not reliable, and the limit was not the network. The points below were reproduced
+by the project lead before anything was changed.
 
-Measured on the 14 validation photos (168 labelled sticks, about 9.9 px/mm):
+| Finding | Before | After the corrections (commit "corrections after an independent review") |
+|---|---|---|
+| `scripts/split_dataset.py` deleted its source folders, then copied from them | data loss | writes to a separate folder, never deletes |
+| The alignment used the sticks as reference and could hide a moved stick | fixed camera, two sticks left, one pushed 2 mm: `ok` | reference is the mat: `fault`, read as 1.99 mm |
+| Millimetres came from the brightness change at edges | a true 2 mm push reported as "at least 3.3 mm" | stretch measurement with search: 0.6 / 1 / 2 / 4 mm read 0.60 / 1.00 / 2.00 / 3.99 mm |
+| A stick pushed 4 mm counted as taken | two "taken" sticks | one taken, one moved 3.99 mm |
+| Nothing taken, one stick moved: `fault` | against the documented rule | `unfinished` |
+| Points could be read from unpainted wood | colour "green", 3 points from the middle of a blue stick | colour only when the full stick length is known; otherwise points pending |
+| "z" presented as significance | not a calibrated probability | renamed "score" |
 
-| Weights, stage | Found | Duplicates | False sticks | Colour right | End-point error, median / p90 |
+Still open from the review (not fixed, in the plan below):
+- **Dense piles.** Simulated full pile, top stick removed, nothing moved, 30 runs: 13 `ok`,
+  0 `fault`, 11 `unclear`, 6 `unfinished`. No false fault any more, but no verdict in 17 of 30.
+- **Thresholds are not error rates.** "1.5 times the worst quiet reading" depends on how many
+  readings there were. With 14 error-free pairs the true error rate can still be up to 19%
+  (95% bound), and quiet pairs are easier than real turns.
+- **The fitted error is not the measurement uncertainty.** It leaves out the alignment, the
+  scale, and correlation between neighbouring stations.
+- **Candidates gate the measurement.** Only stretches proposed by the change score are
+  measured. A movement that the proposal step misses is never measured.
+- **Movement along a stick's own axis** is not measured.
+- **The evaluation cannot tell why a verdict came out.** Right verdict for the wrong reason
+  counts as right today.
+- **Training workflow**: the split by file name is not a split by game; the notebook keeps
+  stale synthetic images; repositories are cloned without a pinned revision.
+
+Statements in earlier versions of this document that were wrong or too strong:
+- "Every missed movement of 0.2 mm or more was a stick without a free stretch" held for
+  sideways pushes in one run only. Pivots and slides were also missed on sticks with 18-32 mm
+  of free stretch.
+- The "median detectable movement" of the simulation (35-80 um) is the threshold times the
+  fitted error on untouched sticks, not a measured detection limit. Measured detection in the
+  41-stick run at 0.2 mm: 10 of 15 sideways, 9 of 15 pivot, 11 of 15 along the axis.
+- The simulation knows the true geometry of every stick. It tests the measurement step, not
+  the judge.
+- "The lens does not cause the bow of the sticks" is the likely reading, not a proof. A
+  calibration target would settle it.
+- "A fixed camera removes drift and parallax" should read "most of it"; check the rest.
+- "YOLO11 cannot represent a stick longer than 480 px": its stride-16 level cannot, coarser
+  levels can. Observed: no box above 485 px for 492 px sticks. The cause is likely, not proven.
+
+Do not spend time on (reviewer's list, accepted): another detector contest; an end-to-end
+fault network; dense optical flow or promptable segmentation in the measurement; more tuning
+on the eleven clips; photorealistic Blender materials; the full second-camera build before
+one fixed camera has a defensible accuracy report.
+
+## Measured results
+
+### Sticks from photos (milestone 1)
+
+14 validation photos, 168 labelled sticks, about 9.9 px/mm:
+
+| Weights, stage | Found | Duplicates | False sticks | Colour right, of the sticks found | End-point error, median / p90 |
 |---|---|---|---|---|---|
 | old YOLO11m colour-class weights "v2", raw boxes (confidence 0.10) | 156 | 2 | 3 | 38.5% | 10.9 / 22.5 mm |
 | the same, after refine + colour | 154 | 0 | 3 | 96.1% | 0.47 / 2.09 mm |
 | YOLO26s, one class, 300 epochs, raw boxes (confidence 0.15) | 166 | 23 | 7 | none | 7.5 / 23.6 mm |
 | the same, after refine + colour (confidence 0.25) | 160 | 1 | 5 | 98.1% | 0.49 / 1.18 mm |
 
-- Images with every stick found and nothing extra: 6 of 14 in both refined rows.
-- The same YOLO26s after only 120 epochs was worse than the old weights (155 found, 13 false,
-  5 duplicates at confidence 0.25). Train long, and choose `detection.confidence_threshold`
-  per model with the sweep of `scripts/evaluate_sticks.py`.
-- Starting from the labelled geometry instead of a detector: 674 of 681 sticks kept, end
-  points move by 0.4 mm (median), colour right 98.2% on the validation photos.
-- The YOLO26s run was trained on a laptop GPU (55 minutes), once. Repeat it on Colab.
+- "Colour right" counts the sticks that were found: 157 of 160, which is 93% of all 168.
+- Photos with every stick found and nothing extra: 6 of 14.
+- YOLO26s after only 120 epochs was worse than the old weights (13 false sticks). Train long
+  and choose `detection.confidence_threshold` per model with `scripts/evaluate_sticks.py`.
+- From the labelled geometry on all 68 photos: 674 of 681 sticks kept; end points move by
+  0.4 mm (median). Colour right 98.2% on the 14 validation photos.
+- One training run on a laptop GPU. No like-for-like YOLO11 run: on that GPU YOLO11s did not
+  learn at all, which contradicts the Colab runs and is treated as a device problem.
+- Known weak points: in bundles a proposal can snap onto a touching neighbour; a false
+  proposal inside a pile passes the mat test; on 720p stills the pile is traced badly.
 
-Weak points found while checking:
-- Inside bundles and piles a proposal can snap onto a touching neighbour, and a false proposal
-  that lies inside a pile passes the mat test (everything under it is "not mat"). A test for
-  "two parallel edges 3 mm apart" would close this.
-- A neighbour that lies across a stick end almost in line can still be followed (kept as an
-  expected failure in `tests/test_refine.py`).
-- On the 720p video stills isolated sticks are traced well; inside the pile several lines lie
-  across sticks and some sticks are missed; colour is unreliable there (the tip is about one
-  pixel wide in chroma and the references come from the photo camera).
-- `scripts/demo.py` on a real clip gives a doubtful verdict. Expected: the judge is interim and
-  the camera moved between the frames.
-- Import of the pre-annotations of `scripts/semi_auto_label.py` into CVAT was not tried.
+### The judge on the recorded turns (milestone 2, first part)
 
-## What milestone 1 does not solve
+Eleven clips, 1280x720 with a picture area of 1280x536, hand-held phone, about 2 px/mm (a
+stick is about 351 x 6 px). Ten are consecutive turns of one game, one shows two crossed
+sticks. No ground truth: nobody measured the sticks.
 
-1. Movement is not measured yet. Two independent observations are compared; that cannot
-   resolve fractions of a millimetre and it depends on finding every stick twice.
-2. The camera in the real recordings is hand-held (see below). The interim judge has no
-   sub-pixel alignment.
-3. Dense piles are untested. The labelled photos have at most 16 sticks; a game starts with 41.
-4. There is no ground truth for faults.
-5. The special Mikado stick has no sample; it cannot be recognised.
-
-## Evidence from the real recordings (`raw/VID_20240215_*.mp4`)
-
-Eleven clips, 1280x720, 30 fps, H.264 at 4-15 Mbit/s. Ten are consecutive turns of one game
-(about 27 sticks at the start), one shows two crossed sticks. Each clip: pile at rest, a hand
-takes one stick, pile at rest.
-
-- Scale is about 2 px/mm: a stick is about 365 x 6 px. (Photos: 9.9 px/mm.)
-- **The camera moves.** Between the still frames before and after a turn the image shifts by
-  0.4 to 10 px. In a plain difference image every stick lights up, not only the one taken.
-- In 4 of 10 clips the hand is already in view in the first frame. The "before" frame must
-  then come from the end of the previous clip.
-- Noise between still frames is about 1 grey level after averaging 20 frames.
-- The old weights (v2) on a still of the real pile: 24 boxes for about 27 sticks, several
-  boxes lie across neighbouring sticks, some sticks are missed.
-- The picture area of the clips is 1280x536 px; the rest of the 720 lines is black.
-
-## Evidence on stick shape and lens (photos)
-
-Measured on 380 sticks with a long stretch that no other stick crosses:
-
-- **Sticks are not straight in the image.** The middle of a stick lies 0.27 mm (median) off
-  the straight line through its ends; 90% are below 0.73 mm, the largest is 1.8 mm. A stick is
-  3 mm wide.
-- **The cause is the sticks, not the lens.** Lens distortion bends a stick more the farther
-  its line passes from the image centre. That explains about 3% of the curvature; sticks near
-  the centre bow as much as sticks far from it (2.6 px against 2.4 px).
-- Rough size of the lens distortion of the photo camera: about 1.4% at the extreme corner
-  (weak fit, an order of magnitude).
-- On the video only 2 isolated sticks could be measured (bow 0.2-0.4 mm): too few to judge
-  that lens.
-- Consequences: movement measurement is not affected, because a stick is compared with
-  itself. A lens calibration is not needed for one top camera with the main lens. The centre
-  line of a stick should be allowed to curve a little (milestone 2, step 4).
-
-## Milestone 2: measure movement in the pixels
-
-**Goal.** Decide a turn from two still frames: which stick was taken, and whether any other
-stick moved, with a stated sensitivity and without relying on a perfect detector.
-
-### First part: done (`scripts/judge_video.py`)
-
-A judge that needs no detector: stills from a clip (`stills.py`), sub-pixel alignment
-(`align.align_stills`), the taken stick from "stick before, mat after" and the movement of
-the other sticks from the brightness change at their edges (`change.py`), verdict
-(`turn.py`). Five outcomes: ok, fault, unclear, unfinished, not judged. See the README.
-
-Measured on the 11 real clips (hand-held phone, about 2 px/mm):
-
-| Turn | Clip | Camera shift | Result |
+| Turn | Clip | Camera shift | Result of the corrected judge |
 |---|---|---|---|
-| 1 | 100858 | 4.9 px | fault: 2 sticks left their place, 9 sticks moved, up to 4.2 mm |
-| 2 | 100909 | 1.9 px | fault: 8 sticks moved, at least 2.0 mm |
-| 3 | 100917 | 0.6 px | fault: 5 sticks moved, at least 2.3 mm |
-| 4 | 100924 | 0.9 px | ok: largest reading on other sticks 0.37 mm |
-| 5 | 100932 | 0.4 px | fault: the neighbour of the taken stick slid into its place, at least 2.4 mm |
-| 6 | 100939 | 2.8 px | ok: largest reading 0.23 mm |
-| 7 | 100946 | 4.7 px | ok: largest reading 0.55 mm |
-| 8 | 100954 | 22.7 px | unclear: 1.4 mm on one stick, but a tilt of the camera could explain 1.1 mm |
-| 9 | 100959 | 7.5 px | ok: largest reading 0.17 mm |
-| 10 | 101008 | 2.4 px | unclear: 1.2 mm along only 10 mm of one stick |
-| | 142552 | 9.1 px | ok: largest reading 0.48 mm |
+| 1 | 100858 | 5.1 px | fault: 2 sticks left their place |
+| 2 | 100909 | 1.8 px | fault: another stick moved 1.55 +- 0.013 mm |
+| 3 | 100917 | 0.6 px | fault: another stick moved 1.59 +- 0.014 mm |
+| 4 | 100924 | 0.9 px | ok, green, 3 points |
+| 5 | 100932 | 0.4 px | fault: another stick moved 2.54 +- 0.011 mm |
+| 6 | 100939 | 2.8 px | ok, colour unknown, points pending |
+| 7 | 100946 | 4.7 px | unclear: maybe 0.48 mm; the alignment on the mat is uncertain there by 0.14 mm |
+| 8 | 100954 | 22.7 px | unclear: maybe 0.62 mm; all sticks shifted together against the mat |
+| 9 | 100959 | 7.5 px | ok, colour unknown, points pending |
+| 10 | 101008 | 2.4 px | unclear: a stick with a clear change that could not be measured |
+| | 142552 | 9.1 px | unclear: sticks and cloth moved about 1.5 mm against each other |
 
-- Alignment correlation 0.993-0.999 on every turn.
-- Still against still (14 pairs from quiet segments, nothing happened): nothing taken,
-  nothing moved; largest reading 0.68 mm. The movement threshold is 1.5 times that: 1.04 mm.
-- Synthetic checks: a push of 0.25 / 0.5 / 1 / 2 mm reads 0.26 / 0.55 / 1.0-1.1 / 2.0 mm.
+- The "+-" value is the error of the line fit only (see "open" above).
+- Coverage: 28-36% of the stick edges could be measured; the middle of the pile cannot.
+- Quiet pairs (two halves of one quiet segment, 14 pairs): nothing taken, nothing moved.
+  Largest displacement 0.29 mm, largest score 34. Thresholds by the 1.5-times rule: 0.44 mm
+  and score 51. They belong to this recording and are a heuristic.
+- Two rules were set after looking at these clips: a "stick became mat" region between 1.6
+  and 1.8 stick widths counts as one taken stick marked ambiguous; a common shift of all
+  sticks against the mat of 0.44 mm or more makes a turn unclear.
+- The verdicts of turns 7, 8 and the crossed clip changed when the reference changed from
+  the sticks to the mat. Without ground truth nobody can say which is right; "unclear" is the
+  honest outcome for hand-held video.
 
-What these numbers are not:
-- There is no ground truth for the clips. The verdicts agree with what a person sees in the
-  aligned difference images; nobody measured the sticks.
-- The thresholds and the two "unclear" rules were set on these same 11 clips of one camera.
-- The threshold is about 1 mm, not the 0.2-0.3 mm estimated above. The quiet segments of a
-  hand-held video are not quiet enough; one of them may still have been settling.
+### Evidence from the recordings and the photos
 
-Known limits of this first part:
-- The edge measurement saturates near 2 mm (a 3 mm push reads 1.9 mm); larger movements are
-  reported as "at least". The verdict is still a fault.
-- Movement of a stick along its own axis shows only at its ends and is missed.
-- With a hand-held camera a tilt cannot be told from the movement of a lone stick near the
-  picture edge: such turns come out "unclear". The allowance assumes a 65 deg field of view
-  (`turn.fov_deg`). A fixed camera removes this case.
-- If a neighbour slides exactly into the place of the taken stick, the pixels equal a legal
-  turn in which the other stick was taken. Only the tip colours could tell.
-- Colour on this video: the classifier's first choice looks right in most tip crops, but its
-  confidence is low; below the floor the stick is "unknown" and scores 0.
+- **The camera moves** between the stills of a turn: 0.4 to 23 px. A plain difference image
+  lights up every stick.
+- In 4 of 10 clips the hand is in view from the first frame; the "before" still then comes
+  from the end of the previous clip.
+- **Sticks are not straight in the image** (380 sticks in the photos): the middle lies 0.27 mm
+  (median) off the line through the ends, up to 1.8 mm. The bow does not depend on where the
+  stick lies in the picture, which points to bent sticks rather than the lens.
+- The photo camera, an older phone, gives 9.9 px/mm, a stick/mat contrast of 143 grey levels
+  and noise of 2.4. Within one photo the axis of a stick is repeatable to a few micrometres
+  on a clean 30 mm stretch; that is a local repeatability, not an accuracy.
 
-### Second part: still to do
+## Milestone 4 (now first): capture and an independent reference
 
-The per-stick measurement described below (profiles across each stick, standard error,
-significance), which should bring the threshold well under 1 mm on a fixed camera; the
-per-camera structure; "not observable" lists; removal of `track.py` and the box comparison.
+The judge needs a coordinate system that does not depend on the sticks. Today it uses the
+texture of the cloth, which the hand can disturb. Build the capture first.
 
-**Why this works** (measured on the photos, and simulated; the simulation is idealised):
-- On the photos the axis of a stick can be located to about 5 um over a clean 30 mm stretch
-  (single frame; contrast stick/mat 143 grey levels, noise 2.4).
-- Simulation of piles with 25-41 sticks at 3.6-6.7 px/mm (`docs/prototypes/edge_measurement_sim.py`):
-  median detectable sideways movement 35-80 um; no false flag in 960-1600 readings of
-  untouched sticks (too few to prove a per-game rate); every miss of 0.2 mm or more was a
-  stick with no stretch that is free of crossings (7-24% of the sticks in 41-stick piles).
-- Estimate for the present 720p hand-held video: 0.2-0.3 mm. A hand-held camera adds parallax
-  for sticks that lie on top of others (about 0.1 mm for 5 mm of camera travel).
+1. **Fix the camera** (arm or tripod over the table). Then use `fine_alignment.reference:
+   identity` and check the residual; a fixed camera still has mount flex and autofocus.
+2. **Markers on the mat** (AprilTag or ChArUco in the corners, some kept out of the fit as a
+   check): scale in mm, and a reference that the hand does not disturb. Keep the mat plain,
+   saturated and matt between them.
+3. **Use the most pixels the camera has.** Photos give 9.9 px/mm, the clips 2 px/mm. For video
+   record 4K (2160 px across 35 cm is about 6 px/mm), at least 1080p, full picture.
+4. **Camera settings**: main lens, fixed zoom, focus, exposure and white balance,
+   stabilisation off.
+5. **One camera profile** (scale, lens parameters where needed) used by every step.
+   Calibrate the lens only where it pays: a wide-angle lens or a tilted camera.
+6. **Record and set aside**: 20 s of an untouched pile; then several games. Put one recording
+   session away as a held-out test set before any tuning.
+7. **Label**: stills with full piles of 41 sticks and the Mikado stick, for the detector; and
+   for 30-50 turns which stick was taken and whether another moved.
 
-**Build.**
-1. *Stills from a clip.* Find the quiet segments at the start and at the end (no hand, no
-   motion), average their frames. If the start is not quiet, use the end of the previous clip.
-   Refuse to judge when a hand is in the still (large non-mat region touching the border).
-2. *Align* the after-still to the before-still to a fraction of a pixel (phase correlation,
-   then ECC affine on the whole frame; then remove the remaining common motion of all sticks
-   with a robust similarity fit on the stick measurements of step 4).
-3. *Find the stick that was taken without the detector*: the region that was stick before and
-   is mat after (`mat.py` masks of the two aligned stills). Fit a line, match it to a known
-   stick or add it. More than one such region means more than one stick left its place.
-4. *Measure every other stick*: on stretches that no other stick crosses, estimate the
-   sideways shift between before and after along the stick (1-D Lucas-Kanade on profiles
-   across the stick, weighted line fit along the stick), and the shift along the axis at the
-   two ends and at the paint edges. Report displacement in mm, its standard error, and the
-   ratio (significance). Evaluate only inside the observed stretch; never extrapolate to the
-   hidden part. A stick without a clean stretch is "not observable".
-   Follow the stick along a gentle curve (a quadratic centre line, also in `refine.py`)
-   instead of a straight line, so that the sampling stays centred on bent sticks. This is a
-   small gain: it matters for the roughly 10% of sticks that bow by more than 0.7 mm.
-5. *Verdict*:
+Done when: with the fixed camera and markers, quiet pairs read below 0.1 mm everywhere, and
+the residual on markers that were kept out of the fit is reported.
 
-   | Sticks that left their place | Other sticks that moved | Verdict |
-   |---|---|---|
-   | exactly one | none | legal, points for its colour |
-   | exactly one | one or more | fault |
-   | none | at most one | turn not finished |
-   | none | two or more | fault |
-   | two or more | any | fault |
+## Milestone 3: a benchmark with known movement
 
-   Always list the sticks that could not be observed.
-6. *Thresholds* from a recording of an untouched pile (see milestone 4), for example 1.5
-   times the largest reading on untouched sticks; never from a guess.
+Thresholds, sensitivity and false-fault rates need ground truth. Three sources:
 
-**Build it per camera.** Steps 1-4 run on the images of one camera and return a result for
-that camera: the stick that was taken, the sticks that moved, the sticks that could not be
-observed. The verdict (step 5) is taken over all cameras; with one camera nothing changes.
-A second camera (milestone 6) is then an addition, not a rewrite. Keep everything that
-depends on the stick set (length, width, markings, colours) in the configuration
-(milestone 7).
+1. **A physical rig**: one real stick on a slide or against feeler gauges, moved by known
+   amounts (0.05 to 5 mm; sideways, pivot about one end, along its axis), at several places
+   in the picture, alone, crossing others, touching others. This includes the real camera,
+   compression and shadows.
+2. **Real legal turns** from a stable scene, and turns with a deliberate nudge.
+3. **Blender pairs** (see `docs/next_steps.md` in `mikado-blender`): exact ground truth,
+   depth, shadows, camera jitter, many pair kinds.
 
-**Done when.**
-- On the 11 clips the taken stick is found in every clip (check each by eye once).
-- Pairs made from two halves of one quiet segment (nothing happened) give no taken stick and
-  no moved stick; the largest reading in mm is reported and becomes the threshold basis.
-- On synthetic pairs (milestone 3): fault detection rate by movement size and kind, and the
-  false-fault rate on legal turns.
-- `track.py` and the box comparison in `judge.py` are deleted.
+The evaluator (`scripts/evaluate_judge.py`) must report, with denominators: verdict right;
+taken stick right; moved stick right; movement size error; `unclear` and `not_judged` counts;
+detection by movement size and kind; false faults on legal turns. Choose the operating point
+per turn (accepted false-fault rate, smallest movement of interest), calibrate on one set of
+piles and report on another.
 
-## Milestone 3: ground truth from Blender
+Done when: a table "movement size against detection rate, at a stated false-fault rate"
+exists for the fixed camera, from data that was not used for tuning.
 
-See `docs/next_steps.md` in `mikado-blender`. Before/after pairs with known movements
-(0.05-2 mm, sideways / pivot / along the axis), camera shake between the frames, labels only
-for visible sticks, colours and pile shapes closer to the real ones. Interface (CSV, labels,
-meta JSON) is defined there; `scripts/evaluate_judge.py` reads the CSV. The same document
-lists renders from several cameras (for milestone 6) and other stick sets (for milestone 7).
+## Milestone 2b: the taken stick in dense piles
 
-## Milestone 4: capture and real data
+A taken stick that crossed many others leaves many small "became mat" pieces. Today they are
+often not joined, and the turn gets no verdict. Reviewer's experiment: voting for lines over
+all "became mat" pixels (Hough), three local line refinements and the known stick length
+removed the problem in 18 of 20 and 19 of 20 simulated legal turns.
 
-The cheapest accuracy comes from the capture, not from the network. The phone does not have
-to be new: the photos used so far come from an older phone and give 9.9 px/mm, a stick/mat
-contrast of 143 grey levels and a noise of 2.4. How the camera is used matters more than its
-model.
+Build: line hypotheses from all lost pixels, short pieces included; score competing
+explanations (one stick taken; a stick moved; two taken; a neighbour slid into the place)
+with lost and gained area, width, length, edge agreement and tip colours; keep the ambiguity
+when two explanations score alike. Do not mask a disputed region as if it were known.
 
-1. **Fix the camera** (arm or tripod over the table). This removes drift and parallax and is
-   required for thresholds below about 0.2 mm.
-2. **Use the most pixels the camera has.** The still photos give 9.9 px/mm; the video clips
-   give about 2 px/mm. For milestone 2 a still photo before and after each turn is better
-   than such video. For video record 4K (about 6 px/mm on a 35 cm field), at least 1080p,
-   with the full picture and no crop.
-3. **Camera settings.** Main lens (1x), not the ultra-wide. Zoom, focus, exposure and white
-   balance fixed. Video stabilisation off: it warps every frame differently.
-4. **Record 20 s of an untouched pile.** This single recording sets every threshold.
-5. **Print markers on the mat** (AprilTag or ChArUco in the corners): scale in mm and an
-   alignment reference that does not depend on the sticks. Keep the mat plain, saturated and
-   matt; wrinkles and sheen cost accuracy.
-6. **Calibrate the lens once per camera, only where it pays**: a wide-angle lens, or the
-   second / tilted camera of milestone 6. Take 10-15 pictures of a printed ChArUco board,
-   let OpenCV compute the lens parameters, store them in a camera profile and undistort
-   every frame on load. The calibration belongs to one lens, zoom and mode (photo or video).
-   One fixed top camera with the main lens does not need it (see the evidence above).
-7. **Label stills** (30-50 frames, including full piles of 41 sticks and the Mikado stick)
-   and retrain. Today's labels stop at 16 sticks.
-8. **Label turns**: for 30-50 turns note which stick was taken and whether another stick
-   moved. This is the only real test of the whole judge.
+Done when: the 41-stick stress script (30 legal turns) gives at least 27 `ok` and no fault,
+and the touching-pair cases stay right.
+
+## Milestone 2c: complete the measurement
+
+- Measure every stretch that can be measured, found from the before-still alone (paired
+  edges, known width), not only the stretches that the change score proposes.
+- Movement along the stick's axis: stick ends, paint edges, two-dimensional registration
+  where there is structure. Report sideways and axial observability separately.
+- Follow a stick along a gentle curve (about 10% of the sticks bow by more than 0.7 mm).
+- Uncertainty: add the alignment error and the correlation along the stick to the fitted
+  error; check that stated intervals hold on the benchmark of milestone 3.
+- Coverage: report measured edge length, sticks with useful support, and sticks that could
+  not be checked, separately.
 
 ## Milestone 5: live video
 
-- Hand mask (a large moving non-mat region that enters from the border), measurement on
-  every frame outside it: catches a stick that wobbles and returns.
-- Turn segmentation from the quiet segments; player from the side the arm enters.
-- A pile model that persists through the game: take inventory once, let the players confirm
-  it, then update it each turn instead of detecting 41 sticks again.
-- Scoring and the end of the game.
+Two stills cannot show a stick that moved and came back. Track visible sticks against the
+last verified state on every frame, outside a hand mask; decide per event, not per frame;
+keep a short evidence clip; let the players confirm disputed turns. A pile model that
+persists through the game replaces detecting 41 sticks again each turn. Movement fully
+under the hand stays unobservable.
 
-## Milestone 6: a second camera (optional)
+## Milestone 6: a second camera (agreed)
 
-**Decision.** One fixed top camera stays the default and is enough for most faults. A second
-camera is supported as an option. A camera at the side is most useful as the second camera,
-not as the only one.
+One fixed top camera stays the default. A second camera is an option; a low camera at the
+side (20-30 deg above the table, opposite the player) sees vertical movement and looks past
+the hand. By geometry, from the top a 2 mm vertical drop of a stick end looks like 0.4 mm at
+100 mm from the picture centre and like nothing at the centre.
 
-**Why.** What one top camera misses, by geometry (camera 500 mm above the table):
+Corrections from the review to the earlier plan:
+- Combine evidence, not final verdicts. A side camera that does not know which stick was
+  taken can mistake the taken stick's movement for a fault. `combine_cameras` exists as
+  structure only; a secondary camera cannot turn an unidentified turn into `ok`.
+- A mat homography does not put a raised stick at its true table position: 10 mm above the
+  mat appears about 27 mm away in a view from 20 deg. Movement is compared within one camera;
+  comparing positions between cameras needs calibrated geometry.
+- Two cameras that each call faults raise the false-fault rate unless calibrated together.
+- Calibrate the lens of a tilted camera before rectifying its image.
+- Compare elevations by experiment; 20-30 deg is a starting point, not a result.
 
-| Stick end drops straight down by | Apparent shift at 0 / 50 / 100 / 150 mm from the image centre |
-|---|---|
-| 1 mm | 0 / 0.10 / 0.20 / 0.30 mm |
-| 2 mm | 0 / 0.20 / 0.40 / 0.60 mm |
+## Milestone 7: stick set profiles (agreed)
 
-It also cannot see under the hand. What tilting a camera changes (elevation = angle above the
-table, 90 deg = straight down; geometry, not measured):
-
-| Elevation | Movement towards / away from the camera | Vertical movement | Table hidden behind a stick lying 10 mm high |
-|---|---|---|---|
-| 90 deg | 100% visible | 0% | 0 mm |
-| 60 deg | 87% | 50% | 6 mm |
-| 45 deg | 71% | 71% | 10 mm |
-| 30 deg | 50% | 87% | 17 mm |
-| 20 deg | 34% | 94% | 27 mm |
-
-- As the only camera a tilted view is workable down to about 45 deg. Below that the sticks
-  hide each other too much and movement along the viewing direction is poorly resolved.
-- As the second camera a low view (20-30 deg) from the side opposite the player is best: it
-  sees vertical movement and looks past the hand.
-
-**Build.**
-1. Roles: the top camera gives the colours, the taken stick and the score. Every camera
-   measures movement in its own image (milestone 2, per camera).
-2. Combine: the turn is a fault if any camera sees a stick other than the target move. A stick
-   counts as checked if at least one camera could measure it. No precise calibration between
-   the cameras is needed for this.
-3. Time: the cameras only have to agree on the quiet moments before and after the turn. Live
-   video (milestone 5) needs them aligned to about one frame.
-4. Tilted view: today's code assumes a view from the top. It uses one pixel scale for the
-   whole image and never accepts a stick longer than 180 mm plus 8% (`refine.length_tolerance`).
-   With markers on the mat (milestone 4) the image is rectified to a virtual top view and the
-   same code runs on it. Movement is compared within one camera, so the height of a stick in
-   the pile does not disturb it. Calibrate the lens of that camera first (milestone 4,
-   step 6): a rectified image is wrong by whatever lens distortion is left in it.
-5. The detector needs training images from the tilted view; Blender renders the same scene
-   from several cameras.
-6. Later, not needed for the verdict: name the same stick in both cameras (which stick
-   moved).
-
-**Done when.**
-- Synthetic pairs rendered from two cameras: a stick end that drops by 1-2 mm near the image
-  centre is missed by the top camera alone and caught with the second camera; the false-fault
-  rate on legal turns does not rise.
-- A real recording with two cameras runs through the same script with a list of cameras.
-
-## Milestone 7: stick set profiles
-
-**Decision.** Other sticks are supported as a configuration per set (a profile), chosen once
-per game. Automatic recognition of an unknown set is not a goal.
+Other sticks as one configuration per set, chosen once per game.
 
 | Variation | Decision | Reason |
 |---|---|---|
-| Other length, width or tip length, one size per set | support | already configuration (`sticks.*` in `configs/judge.yaml`) |
-| Other tip colours, same marking style | support | label 20-30 photos of the set and refit with `scripts/fit_colours.py` |
-| Other marking styles: rings, bands, spiral | support | needs a colour profile along the stick; the Mikado stick of the present set needs it anyway |
-| Very different sticks: plastic, fully coloured, much thicker | support by retraining | the detector has only seen one wooden set; Blender can produce training data for a set |
-| Mixed lengths in one game | reject | the known length gives the pixel scale and places hidden ends |
-| Two sets mixed in one game | reject | ambiguous colours, little benefit |
-| Recognising an unknown set automatically | reject | large effort, less reliable than choosing a profile |
+| Other length, width or tip length, one size per set | support | configuration (`sticks.*`); `colour.py` now uses the tip length |
+| Other tip colours, same marking style | support | label 20-30 photos, refit with `scripts/fit_colours.py` |
+| Rings, bands, spiral | support | needs a colour profile along the stick; the Mikado stick needs it anyway |
+| Plastic, fully coloured, much thicker sticks | support by retraining | the detector has seen one wooden set |
+| Mixed lengths in one game; two sets in one game; recognising an unknown set | reject | the known length gives scale and hidden ends; ambiguity; effort |
 
-Movement measurement does not depend on the set: it follows edges.
+A set must have sticks of one length that are rigid (a small bow is fine), a mat colour
+clearly different from every stick colour, and markings large enough for the camera (rings
+of 1-2 mm need 4K). A grey mat is rejected by `mat.py`.
 
-**A set must meet these conditions.**
-- All sticks have the same length and are rigid. A small bow is fine (the present set bows
-  up to 1.8 mm over 180 mm); more than about one stick width is not.
-- The mat colour differs clearly from every stick colour, the stick body included.
-- The markings are large enough for the camera. Rings of 1-2 mm need 4K; they do not work
-  at 720p.
+## Which movement is caught where
 
-**Build.**
-1. One profile file per set: dimensions, classes and points, marking references, and
-   optionally its own detector weights. `configs/classes.yaml`, `configs/colours.yaml` and the
-   `sticks` section of `configs/judge.yaml` move into it.
-2. Colour profile: describe a stick by its colours along its length (a sequence of bands), not
-   by one tip colour. A solid tip is the simplest case. First use: the Mikado stick.
-3. `scripts/fit_colours.py` fits the references of a profile from labelled photos and reports
-   the leave-one-image-out accuracy.
-4. `scripts/evaluate_sticks.py` decides whether the detector must be retrained for a set.
-
-**Done when.**
-- The Mikado stick of the present set is recognised.
-- A second real set runs with a new profile and without code changes; its stick-level table
-  is reported.
+| What happens during the turn | Caught by |
+|---|---|
+| A stick ends up sideways in a different place | the judge today, where a stretch can be measured |
+| A stick slides along its own axis | milestone 2c |
+| A stick wobbles and returns | milestone 5 |
+| A stick end drops straight down | milestone 6; from the top only away from the picture centre |
+| A stick moves under the hand | partly milestone 6; otherwise not observable |
+| A stick buried in the pile moves | not observable; coverage says how much was checked |
 
 ## Limits that remain
 
 - Sticks buried in the middle of the opening pile cannot be checked by any camera.
-- Movement fully hidden under the hand cannot be checked.
-
-## Open questions
-
-- A like-for-like comparison of YOLO26 with YOLO11 is missing: on the Apple GPU used for the
-  check, YOLO11s did not learn at all (best mAP50 0.011, stopped at epoch 41), which
-  contradicts the Colab runs and is treated as a device problem. Repeat on Colab if it matters.
-- Colour references belong to one stick set, mat, camera and light. Refit with
-  `scripts/fit_colours.py` when one of them changes. Colour on 720p video is unverified.
-- Whether detector proposals are good enough in a 41-stick pile is unknown until such piles
-  are labelled. If not, the fallback is a network that predicts tips and stick bodies per
-  pixel and assembles sticks with the known length, trained on Blender data.
+- If a neighbour slides exactly into the place of the taken stick, the pixels equal a legal
+  turn in which the other stick was taken. Only the tip colours can tell.
+- A hand-held camera on a cloth that the hand can move leaves turns "unclear". That is by
+  design.
