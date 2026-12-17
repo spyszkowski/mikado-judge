@@ -16,7 +16,9 @@ Outputs in ``--output``: ``turn_NN.json`` / ``turn_NN.png`` per turn,
 ``tips.jpg`` (tips of every taken stick with the colour reading).
 ``--reel FILE.mp4`` writes a demo reel. ``--null-check`` instead compares the
 two halves of every quiet hand-free segment of at least 16 frames (nothing
-happened: the expected status is "unfinished") and prints the largest reading.
+happened: the expected status is "unfinished"), measures every measurable stick
+stretch and prints the largest displacement, the largest z and the thresholds
+that follow from the rule in ``configs/judge.yaml`` (section ``movement``).
 
 Example:
     PYTHONPATH=src:. python scripts/judge_video.py recordings/VID_20240215_10*.mp4 \\
@@ -43,11 +45,12 @@ sys.path.insert(0, str(REPO / "src"))
 from mikado.colour import ColourClassifier  # noqa: E402
 from mikado.stills import ClipStills, average_frames, extract_stills, iter_frames  # noqa: E402
 from mikado.turn import (  # noqa: E402
-    STATUS_NOT_JUDGED, PreparedTurn, TurnConfig, TurnResult, judge_prepared, load_points, prepare_turn,
+    STATUS_NOT_JUDGED, MovementConfig, PreparedTurn, TurnConfig, TurnResult, judge_prepared, load_points,
+    prepare_turn,
 )
 from mikado.visualize import (  # noqa: E402
-    banner_text, contact_sheet, draw_turn_panel, reel_caption, reel_table_card, reel_title_card, reel_verdict_card,
-    tip_crops,
+    contact_sheet, draw_turn_panel, reel_caption, reel_table_card, reel_title_card, reel_verdict_card,
+    result_banner, tip_crops,
 )
 
 logger = logging.getLogger("judge_video")
@@ -125,8 +128,9 @@ def main(argv: list[str] | None = None) -> int:
         score += turn.result.points
         logger.info("Turn %d %s: %s - %s", turn.index, turn.clip.name, turn.result.status, turn.result.reason)
     write_outputs(turns, args.output, scale, scale_source)
-    threshold = float((config.get("change") or {}).get("threshold_mm", float("nan")))
-    footnote = f"Hand-held phone video, {scale:.0f} px/mm. Movement threshold {threshold:.1f} mm."
+    move = MovementConfig.from_config(config)
+    footnote = (f"Hand-held phone video, {scale:.0f} px/mm. A stick counts as moved from "
+                f"{move.min_displacement_mm:.2f} mm (and z >= {move.min_significance:.0f}).")
     selected = _parse_turns(args.reel_turns, len(turns))
     if args.slides:
         write_slides(turns, selected, args.slides, footnote)
@@ -248,11 +252,21 @@ def _row(turn: Turn, score: int) -> dict[str, Any]:
         "taken": len(r.taken),
         "taken_length_mm": [round(t.length_mm, 1) for t in r.taken],
         "moved": len(r.moved_sticks),
-        "moved_segments": len(r.moved),
-        "largest_moved_mm": round(max((m.displacement_mm for m in r.moved_sticks), default=0.0), 2),
+        "moved_sticks": [
+            {"displacement_mm": round(m.displacement_mm, 3), "standard_error_mm": round(m.standard_error_mm, 4),
+             "z": round(m.z, 1), "effective_z": round(m.effective_z, 1), "stretch_length_mm": round(m.length_mm, 1),
+             "n_stations": m.n_stations, "allowance_mm": round(m.allowance_mm, 3), "state": m.state,
+             "candidate_mm": round(m.candidate_mm, 2)}
+            for m in r.moved_sticks],
+        "candidate_segments": len(r.moved),
+        "measured_candidates": len(r.measured),
+        "unmeasured_candidates": len(r.unmeasured),
+        "largest_unmeasured_mm": round(max((u.candidate_mm for u in r.unmeasured), default=0.0), 2),
         "confirmed": sum(1 for m in r.moved_sticks if m.confirmed),
-        "camera_allowance_mm": round(max((m.allowance_mm for m in r.moved_sticks), default=0.0), 2),
+        "largest_displacement_mm": None if r.largest_displacement_mm is None else round(r.largest_displacement_mm, 3),
+        "largest_z": None if r.largest_z is None else round(r.largest_z, 1),
         "largest_reading_mm": None if r.largest_reading_mm is None else round(r.largest_reading_mm, 3),
+        "checked_fraction": None if r.checked_fraction is None else round(r.checked_fraction, 3),
         "status": r.status,
         "colour": ", ".join(f"{t.colour} ({t.classifier_colour} {t.colour_confidence:.2f})" for t in r.taken),
         "points": r.points,
@@ -261,18 +275,29 @@ def _row(turn: Turn, score: int) -> dict[str, Any]:
     }
 
 
+def _moved_cell(m: dict[str, Any]) -> str:
+    """One moved stick in the summary table: displacement +- s.e., z, stretch, state."""
+    tilt = f" (tilt allowance {m['allowance_mm']:.2f})" if m["allowance_mm"] >= 0.005 else ""
+    return (f"{m['displacement_mm']:.2f} +- {m['standard_error_mm']:.3f}, z {m['z']:.0f}{tilt}, "
+            f"{m['stretch_length_mm']:.0f} mm, {m['state']}")
+
+
 def _markdown(rows: list[dict[str, Any]], scale: float, source: str, score: int) -> str:
     lines = [
         "# Judged turns (pixel path)", "",
         f"Pixel scale {scale:.3f} px/mm ({source}). Total score {score}.", "",
-        "| Turn | Clip | Before-still | Corr. | Shift px | Taken (mm) | Moved sticks (largest mm) | Confirmed | Largest reading mm | Status | Colour (classifier, margin) | Points |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Turn | Clip | Before-still | Corr. | Shift px | Taken (mm) | Moved sticks: displacement +- s.e. mm, z, stretch mm, state | Largest measured mm (z) | Unmeasured candidates (largest stage-1 mm) | Checked | Status | Colour (classifier, margin) | Points |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         taken = f"{r['taken']} ({', '.join(str(x) for x in r['taken_length_mm'])})" if r["taken"] else "0"
+        moved = "<br>".join(_moved_cell(m) for m in r["moved_sticks"]) or "none"
+        checked = "" if r["checked_fraction"] is None else f"{100 * r['checked_fraction']:.0f}%"
+        largest = "" if r["largest_displacement_mm"] is None else f"{r['largest_displacement_mm']:.2f} ({r['largest_z']:.0f})"
         lines.append(
             f"| {r['turn']} | {r['clip']} | {r['before_source']} | {r['correlation']} | {r['shift_px']} | {taken} | "
-            f"{r['moved']} ({r['largest_moved_mm']}) | {r['confirmed']} | {r['largest_reading_mm']} | {r['status']} | {r['colour']} | {r['points']} |"
+            f"{moved} | {largest} | {r['unmeasured_candidates']} ({r['largest_unmeasured_mm']}) | {checked} | "
+            f"{r['status']} | {r['colour']} | {r['points']} |"
         )
     lines += ["", "Reasons:", ""] + [f"- Turn {r['turn']}: {r['reason']}" for r in rows]
     return "\n".join(lines) + "\n"
@@ -295,7 +320,7 @@ def write_slides(turns: list[Turn], selected: list[int], folder: Path, footnote:
             continue
         cv2.imwrite(str(folder / f"turn_{turn.index:02d}.png"),
                     reel_verdict_card(r, f"Turn {turn.index}", score, SLIDE_SIZE))
-        rows.append((f"Turn {turn.index}", r.status, banner_text(r.status, r.points), _short_detail(r)))
+        rows.append((f"Turn {turn.index}", r.status, result_banner(r), _short_detail(r)))
     cv2.imwrite(str(folder / "turn_table.png"), reel_table_card(rows, score, SLIDE_SIZE, footnote))
     logger.info("Wrote %d slides to %s", len(rows) + 1, folder)
 
@@ -354,7 +379,7 @@ def _write_reel_with(backend: int, codec: str, turns: list[Turn], selected: list
                 writer.write(reel_caption(_fit(frame), label))
                 count += 1
             hold(reel_verdict_card(r, label, score, REEL_SIZE), VERDICT_SECONDS)
-            rows.append((label, r.status, banner_text(r.status, r.points), _short_detail(r)))
+            rows.append((label, r.status, result_banner(r), _short_detail(r)))
         hold(reel_table_card(rows, score, REEL_SIZE, footnote), CLOSING_SECONDS)
     finally:
         writer.release()
@@ -370,12 +395,13 @@ def _short_detail(r: TurnResult) -> str:
     taken = "" if not r.taken else (f"{r.taken[0].colour} taken, " if r.taken[0].colour != "unknown"
                                     else "stick taken, ")
     if not r.moved_sticks:
+        if r.status == "unclear":
+            return f"{taken}maybe moved (stick not measurable)"
         return f"{taken}nothing else moved"
     largest = max(m.displacement_mm for m in r.moved_sticks)
     if r.status == "fault":
         return f"{taken}another stick moved {largest:.1f} mm"
-    confirmed = [m for m in r.moved_sticks if m.confirmed]
-    why = "too little to tell" if confirmed else "camera moved"
+    why = "weak evidence" if any(m.state == "weak" for m in r.moved_sticks) else "camera moved"
     return f"{taken}maybe moved {largest:.1f} mm ({why})"
 
 
@@ -397,7 +423,11 @@ def _parse_turns(text: str | None, n: int) -> list[int]:
 
 def null_check(args: argparse.Namespace, config: dict[str, Any]) -> int:
     """Halves of every quiet hand-free segment of at least ``--null-min-frames`` frames
-    at either end of a clip: nothing happened, so nothing must be taken or moved."""
+    at either end of a clip: nothing happened, so nothing must be taken or moved.
+
+    Every measurable stretch of each pair is measured (``measure_all``); the rule of
+    ``configs/judge.yaml`` turns the largest displacement and the largest z into the
+    thresholds ``movement.min_displacement_mm`` and ``movement.min_significance``."""
     rows = []
     for clip in args.clips:
         stills = extract_stills(clip, config)
@@ -412,29 +442,47 @@ def null_check(args: argparse.Namespace, config: dict[str, Any]) -> int:
                 scale, source = args.px_per_mm, "command line"
             else:
                 scale, source = None, None
-            r = judge_prepared(prep, config, scale, None, None, px_per_mm_source=source)
+            r = judge_prepared(prep, config, scale, None, None, px_per_mm_source=source, measure_all=True)
             reading = r.largest_reading_mm or 0.0
             row = {
                 "clip": clip.name, "segment": name, "frames": [a0, a1 - 1], "halves": [mid - a0, a1 - mid],
-                "status": r.status, "taken": len(r.taken), "moved": len(r.moved),
+                "status": r.status, "taken": len(r.taken), "moved": len(r.moved_sticks),
+                "candidates": len(r.moved), "unmeasured": len(r.unmeasured),
                 "correlation": round(float(r.alignment.get("correlation", float("nan"))), 4),
                 "px_per_mm": round(float(r.px_per_mm or 0.0), 3), "px_per_mm_source": r.px_per_mm_source,
-                "largest_reading_mm": round(reading, 3), "largest_reading_px": round(reading * (r.px_per_mm or 0.0), 3),
+                "largest_displacement_mm": round(r.largest_displacement_mm or 0.0, 4),
+                "largest_z": round(r.largest_z or 0.0, 2),
+                "largest_stage1_reading_mm": round(reading, 3),
+                "checked_fraction": None if r.checked_fraction is None else round(r.checked_fraction, 3),
             }
             rows.append(row)
             print(f"{clip.name} {name:5s} frames {a0}-{a1 - 1}: status {r.status}, taken {len(r.taken)}, "
-                  f"moved {len(r.moved)}, largest reading {row['largest_reading_mm']:.3f} mm "
-                  f"= {row['largest_reading_px']:.3f} px (scale {row['px_per_mm']} px/mm, {r.px_per_mm_source})")
+                  f"moved {row['moved']} (candidates {row['candidates']}, unmeasured {row['unmeasured']}), "
+                  f"largest displacement {row['largest_displacement_mm']:.3f} mm, largest z {row['largest_z']:.1f}, "
+                  f"stage-1 reading {reading:.3f} mm, checked {row['checked_fraction']} "
+                  f"(scale {row['px_per_mm']} px/mm, {r.px_per_mm_source})")
     if not rows:
         print("no segment long enough")
         return 1
-    worst = max(rows, key=lambda r: r["largest_reading_mm"])
+    worst_d = max(rows, key=lambda r: r["largest_displacement_mm"])
+    worst_z = max(rows, key=lambda r: r["largest_z"])
+    worst_1 = max(rows, key=lambda r: r["largest_stage1_reading_mm"])
     ok = all(r["status"] == "unfinished" for r in rows)
-    threshold = float((config.get("change") or {}).get("threshold_mm", float("nan")))
-    print(f"pairs: {len(rows)}, all unfinished: {ok}; largest reading {worst['largest_reading_mm']:.3f} mm "
-          f"({worst['largest_reading_px']:.3f} px) in {worst['clip']} {worst['segment']}; "
-          f"1.5 x largest = {1.5 * worst['largest_reading_mm']:.3f} mm; configured threshold {threshold} mm")
-    (args.output / "null_check.json").write_text(json.dumps({"pairs": rows, "largest": worst}, indent=2))
+    move = MovementConfig.from_config(config)
+    derived = {"min_displacement_mm": round(1.5 * worst_d["largest_displacement_mm"], 3),
+               "min_significance": round(1.5 * worst_z["largest_z"], 1)}
+    print(f"pairs: {len(rows)}, all unfinished: {ok}")
+    print(f"largest displacement {worst_d['largest_displacement_mm']:.3f} mm ({worst_d['clip']} {worst_d['segment']}); "
+          f"largest z {worst_z['largest_z']:.1f} ({worst_z['clip']} {worst_z['segment']}); "
+          f"largest stage-1 reading {worst_1['largest_stage1_reading_mm']:.3f} mm")
+    print(f"rule: min_displacement_mm = 1.5 x {worst_d['largest_displacement_mm']:.3f} = "
+          f"{derived['min_displacement_mm']:.3f} (configured {move.min_displacement_mm}); "
+          f"min_significance = 1.5 x {worst_z['largest_z']:.1f} = {derived['min_significance']:.1f} "
+          f"(configured {move.min_significance})")
+    (args.output / "null_check.json").write_text(json.dumps(
+        {"pairs": rows, "largest_displacement": worst_d, "largest_z": worst_z, "derived_thresholds": derived,
+         "configured": {"min_displacement_mm": move.min_displacement_mm, "min_significance": move.min_significance}},
+        indent=2))
     return 0 if ok else 2
 
 

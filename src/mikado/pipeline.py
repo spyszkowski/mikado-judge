@@ -1,8 +1,10 @@
-"""Stick observation pipeline: detect -> refine -> colour, and judging a turn.
+"""Stick observation pipeline: detect -> refine -> colour.
 
 The detector proposes sticks, the refiner measures their geometry from the
-pixels, the colour classifier reads the painted tips. ``judge_turn`` aligns a
-before/after pair, observes both frames, matches the sticks and judges the turn.
+pixels, the colour classifier reads the painted tips. Used to observe the sticks
+of one photo (``scripts/run_inference.py``, ``evaluate_sticks.py``, the
+pre-annotations of ``semi_auto_label.py``). A turn is judged from the pixels by
+``mikado.turn.judge_stills``, without the detector.
 """
 
 from __future__ import annotations
@@ -15,13 +17,10 @@ from typing import Protocol
 import numpy as np
 import yaml
 
-from mikado.align import AlignmentResult, FrameAligner
 from mikado.colour import ColourClassifier
 from mikado.detect import Detector, Stick
-from mikado.judge import Judge, JudgmentResult
 from mikado.mat import MatModel
 from mikado.refine import StickRefiner
-from mikado.track import StickMatcher
 
 logger = logging.getLogger(__name__)
 
@@ -93,39 +92,6 @@ def build_observer(
     base_dir = config_path.resolve().parent.parent
     classifier = ColourClassifier.from_config(config, base_dir=base_dir)
     return StickObserver(detector, refiner, classifier)
-
-
-@dataclass
-class TurnJudgment:
-    """Judgment of one turn with what it was based on (for display and debugging)."""
-
-    result: JudgmentResult
-    before: Observation
-    after: Observation                    # observed on the aligned after frame
-    alignment: AlignmentResult
-
-
-def judge_turn(
-    before_frame: np.ndarray,
-    after_frame: np.ndarray,
-    observer: StickObserver,
-    aligner: FrameAligner,
-    matcher: StickMatcher,
-    judge: Judge,
-) -> TurnJudgment:
-    """Align the after frame to the before frame, observe both (detect -> refine ->
-    colour), match the sticks and judge the turn.
-
-    Interim: movement is judged by comparing the two refined observations.
-    """
-    alignment = aligner.align(before_frame, after_frame)
-    if not alignment.success:
-        logger.warning("Alignment failed or unreliable (inliers=%d)", alignment.n_inliers)
-    before = observer.observe(before_frame)
-    after = observer.observe(alignment.aligned_frame)
-    logger.info("Observed: %d sticks before, %d after", len(before.sticks), len(after.sticks))
-    match = matcher.match(before.sticks, after.sticks)
-    return TurnJudgment(judge.judge(match), before, after, alignment)
 
 
 def _as_uint8(frame: np.ndarray) -> np.ndarray:

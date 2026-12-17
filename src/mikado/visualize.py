@@ -9,16 +9,9 @@ import numpy as np
 
 from mikado.detect import Stick
 from mikado.mat import content_box
-from mikado.judge import JudgmentResult, StickMovement
 from mikado.utils import obb_centroid
 
-# Colour palette (BGR)
-_COLOUR_OK = (0, 200, 0)        # Green — stick did not move
-_COLOUR_MOVED = (0, 0, 220)     # Red — stick moved (fault)
-_COLOUR_TARGET = (0, 180, 255)  # Orange — target stick
-_COLOUR_NEW = (200, 200, 0)     # Cyan — new / previously occluded stick
-_COLOUR_REMOVED = (200, 0, 200) # Magenta — removed stick
-_COLOUR_ARROW = (30, 30, 240)   # Dark red — displacement arrow
+_COLOUR_OK = (0, 200, 0)        # default box colour of draw_sticks (BGR)
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -54,102 +47,8 @@ def draw_sticks(
     return out
 
 
-def draw_judgment(
-    frame_before: np.ndarray,
-    frame_after: np.ndarray,
-    result: JudgmentResult,
-) -> np.ndarray:
-    """Create a side-by-side visualisation of a judgment result.
-
-    - Green OBBs: sticks that did not move
-    - Red OBBs: sticks that moved (fault cause)
-    - Orange OBBs: the target stick
-    - Arrows on before-frame: displacement vectors
-
-    Returns:
-        Combined side-by-side image (before | after).
-    """
-    before_vis = frame_before.copy()
-    after_vis = frame_after.copy()
-
-    # Build lookup sets
-    target_before = result.target_stick
-    moved_before_ids = {id(mv.before) for mv in result.moved_sticks}   # Stick is not hashable
-
-    for mv in result.all_movements:
-        is_target = mv.before is target_before
-        is_moved = id(mv.before) in moved_before_ids
-
-        colour = _COLOUR_TARGET if is_target else (_COLOUR_MOVED if is_moved else _COLOUR_OK)
-
-        # Draw OBBs on before and after
-        _draw_obb(before_vis, mv.before.corners, colour)
-        _draw_obb(after_vis, mv.after.corners, colour)
-
-        # Draw displacement arrow on before frame
-        if is_moved or is_target:
-            cx_b, cy_b = obb_centroid(mv.before.corners)
-            cx_a, cy_a = obb_centroid(mv.after.corners)
-            cv2.arrowedLine(
-                before_vis,
-                (int(cx_b), int(cy_b)),
-                (int(cx_a), int(cy_a)),
-                _COLOUR_ARROW,
-                thickness=2,
-                tipLength=0.3,
-            )
-
-    # Draw removed sticks
-    for stick in result.removed_sticks:
-        _draw_obb(before_vis, stick.corners, _COLOUR_REMOVED)
-
-    # Draw new sticks
-    for stick in result.new_sticks:
-        _draw_obb(after_vis, stick.corners, _COLOUR_NEW)
-
-    # Verdict overlay
-    verdict_text = "FAULT" if result.fault else "OK"
-    verdict_colour = _COLOUR_MOVED if result.fault else _COLOUR_OK
-    for vis in (before_vis, after_vis):
-        cv2.putText(vis, verdict_text, (20, 50), _FONT, 1.8, verdict_colour, 3, cv2.LINE_AA)
-
-    # Resize both to same height, then concatenate
-    h = max(before_vis.shape[0], after_vis.shape[0])
-    before_vis = _pad_to_height(before_vis, h)
-    after_vis = _pad_to_height(after_vis, h)
-
-    return np.concatenate([before_vis, after_vis], axis=1)
-
-
-def draw_movement_details(
-    frame: np.ndarray,
-    movements: list[StickMovement],
-) -> np.ndarray:
-    """Overlay per-stick movement metrics as text on the frame."""
-    out = frame.copy()
-    for i, mv in enumerate(movements):
-        cx, cy = obb_centroid(mv.before.corners)
-        text = f"d={mv.centroid_displacement_px:.1f}px a={mv.angle_change_deg:.1f}° iou={mv.iou:.2f}"
-        y = int(cy) + 15 * (i % 3)
-        cv2.putText(out, text, (int(cx) + 5, y), _FONT, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
-    return out
-
-
-def _draw_obb(frame: np.ndarray, corners: np.ndarray, colour: tuple[int, int, int]) -> None:
-    pts = corners.astype(np.int32).reshape((-1, 1, 2))
-    cv2.polylines(frame, [pts], isClosed=True, color=colour, thickness=2)
-
-
-def _pad_to_height(img: np.ndarray, target_h: int) -> np.ndarray:
-    h, w = img.shape[:2]
-    if h >= target_h:
-        return img
-    pad = np.zeros((target_h - h, w, 3), dtype=img.dtype)
-    return np.concatenate([img, pad], axis=0)
-
-
 # ---------------------------------------------------------------------------
-# Pixel-based turn judge (mikado.turn): turn pictures, contact sheet, demo reel
+# Turn judge (mikado.turn): turn pictures, contact sheet, demo reel
 # ---------------------------------------------------------------------------
 
 _GREEN = (60, 200, 60)
@@ -169,10 +68,22 @@ _STICK_WIDTH_MM = 3.0
 _CARD_MAX_LABELS = 4
 
 
-def banner_text(status: str, points: int) -> str:
-    """Large verdict word: "OK +10", "FAULT", "CHECK", "NOT JUDGED", "NOT FINISHED"."""
+def banner_text(status: str, points: int, colour_known: bool = True) -> str:
+    """Large verdict word: "OK +10", "FAULT", "CHECK", "NOT JUDGED", "NOT FINISHED";
+    an OK with an unknown colour is just "OK" (no "+0")."""
     word = _BANNER_WORDS.get(status, status.upper())
-    return f"{word} +{points}" if status == "ok" else word
+    return f"{word} +{points}" if status == "ok" and colour_known else word
+
+
+def result_banner(result: Any) -> str:
+    """``banner_text`` of a ``TurnResult``."""
+    return banner_text(result.status, result.points, getattr(result, "colour_known", True))
+
+
+def coverage_text(result: Any) -> str:
+    """"checked 78% of the stick edges" (empty when unknown)."""
+    fraction = getattr(result, "checked_fraction", None)
+    return "" if fraction is None else f"checked {100 * fraction:.0f}% of the stick edges"
 
 
 def banner_colour(status: str) -> tuple[int, int, int]:
@@ -186,14 +97,18 @@ def summary_line(result: Any) -> str:
         return result.reason
     if len(result.taken) == 1:
         t = result.taken[0]
-        colour = "colour unknown" if t.colour == "unknown" else f"{t.colour} stick, {t.points} points"
+        if t.colour == "unknown":
+            colour = "colour unknown"
+        else:
+            colour = f"{t.colour} stick, {t.points} points" if result.status == "ok" else f"{t.colour} stick"
         return f"{result.reason} ({colour})"
     return result.reason
 
 
 def moved_label(m: Any) -> str:
-    """Label of one moved stick, e.g. "moved 2.0 mm" (or "moved 1.4 mm?" when not confirmed)."""
-    return f"moved {m.displacement_mm:.1f} mm" + ("" if m.confirmed else "?")
+    """Label of one moved stick, e.g. "moved 0.52 mm" (or "moved 0.52 mm?" when not
+    confirmed: weak evidence or explainable by the camera)."""
+    return f"moved {m.displacement_mm:.2f} mm" + ("" if m.confirmed else "?")
 
 
 def draw_taken(image: np.ndarray, result: Any, thickness: int = 2) -> np.ndarray:
@@ -206,7 +121,7 @@ def draw_taken(image: np.ndarray, result: Any, thickness: int = 2) -> np.ndarray
 
 
 def draw_moved(image: np.ndarray, result: Any, label_scale: float | None = 0.9, thickness: int = 2) -> np.ndarray:
-    """One outline per moved stick (red: confirmed, amber: could be the camera) and,
+    """One outline per moved stick (red: confirmed, amber: weak or could be the camera) and,
     unless ``label_scale`` is None, one non-overlapping label with its size."""
     out = image.copy()
     scale = result.px_per_mm or 1.0
@@ -257,10 +172,13 @@ def draw_turn_panel(result: Any, title: str) -> np.ndarray:
         _text(panel, "before", (12, 34), 1.0, _WHITE, outline=True)
         _text(panel, "after (aligned)", (panel.shape[1] // 2 + 12, 34), 1.0, _WHITE, outline=True)
     head = np.full((80, panel.shape[1], 3), _DARK, np.uint8)
-    _text(head, banner_text(result.status, result.points), (16, 60), 1.8, banner_colour(result.status), thickness=4)
+    _text(head, result_banner(result), (16, 60), 1.8, banner_colour(result.status), thickness=4)
     _text(head, title, (head.shape[1] - 16 - _text_width(title, 0.9, 2), 50), 0.9, _WHITE)
     foot = np.full((56, panel.shape[1], 3), _DARK, np.uint8)
     _text(foot, summary_line(result), (16, 38), 0.9, _WHITE)
+    checked = coverage_text(result)
+    if checked:
+        _text(head, checked, (head.shape[1] - 16 - _text_width(checked, 0.6, 1), 74), 0.6, _WHITE, thickness=1)
     return np.vstack([head, panel, foot])
 
 
@@ -338,8 +256,12 @@ def reel_verdict_card(result: Any, turn_label: str, score: int, size: tuple[int,
     k = h / 720.0
     card = np.full((h, w, 3), _DARK, np.uint8)
     cv2.rectangle(card, (0, 0), (w, int(130 * k)), banner_colour(result.status), -1)
-    _text(card, banner_text(result.status, result.points), (int(40 * k), int(100 * k)), 3.0 * k, _WHITE,
+    _text(card, result_banner(result), (int(40 * k), int(100 * k)), 3.0 * k, _WHITE,
           thickness=max(1, int(7 * k)))
+    checked = coverage_text(result)
+    if checked:
+        _text(card, checked, (w - int(40 * k) - _text_width(checked, 0.7 * k, max(1, int(2 * k))), int(118 * k)),
+              0.7 * k, _WHITE, thickness=max(1, int(2 * k)))
     _text(card, turn_label, (w - int(40 * k) - _text_width(turn_label, 1.4 * k, int(3 * k)), int(80 * k)),
           1.4 * k, _WHITE, thickness=max(1, int(3 * k)))
     top, bottom = int(150 * k), int(140 * k)

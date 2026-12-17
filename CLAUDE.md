@@ -8,82 +8,86 @@ removing sticks from a tangled pile. The rule is: you may only move
 the stick you are trying to pick up. If any OTHER stick moves during
 your turn, that is a "fault" and your turn ends.
 
-The system uses a camera (mobile phone) pointed at the playing field
-to detect all sticks, track them across frames, and determine whether
-a fault occurred — i.e., whether any non-target stick moved during a
-player's turn.
+The system uses a camera (mobile phone) pointed at the playing field.
+From a before- and an after-still of each turn it finds the stick that
+was taken and measures, in the pixels, whether any other stick moved —
+i.e., whether a fault occurred.
 
 
 ## Technical Architecture
 
+One judge: `mikado.turn.judge_stills(before, after, config)`. demo.py,
+evaluate_judge.py, judge_video.py and notebooks/visualize_detections.ipynb use it.
+
 ```
-before photo ─┐
-              ├─ align: ORB + RANSAC homography warps "after" onto "before"
-after photo ──┘
-  each photo (StickObserver, mikado.pipeline):
-     detect  — YOLO-OBB, one class: proposals only
-     refine  — line, ends and pixel scale measured from the pixels (mat colour model)
-     colour  — tip colour vs. fitted references (configs/colours.yaml)
-  match sticks (Hungarian) → judge (target + moved sticks) → score (game)
+before-still ─┐
+              ├─ align (phase correlation, rigid ECC, robust similarity fit)
+after-still ──┘
+  taken stick: "stick before, mat after" (mat masks)              mikado.change
+  movement:    stage 1 normal flow proposes candidate sticks      mikado.change
+               stage 2 precise measurement of each candidate      mikado.measure
+  verdict:     ok / fault / unclear / unfinished / not_judged     mikado.turn
+  score:       game flow                                          mikado.game
 ```
 
-`mikado.pipeline.judge_turn(before, after, observer, aligner, matcher, judge)`
-is the one function that runs a turn; demo.py, evaluate_judge.py and
-notebooks/visualize_detections.ipynb all use it.
+### Core Pipeline
 
-**Interim:** movement is still judged by comparing two refined observations
-(box centre shift in pixels and angle change). This is a stop-gap until movement
-is measured directly in the pixels (see `docs/next_steps.md`).
+1. **Stills** (`stills.py`): for recorded clips, the average of the quiet,
+   hand-free frames before and after the hand; a hand in a still: not judged.
 
-### Core Pipeline (Phase 1)
+2. **Alignment** (`align.py`, `align_stills`): phase correlation, rigid ECC,
+   robust (Tukey) similarity fit on the sticks, exposure match. ORB + RANSAC
+   (`FrameAligner`) is the fallback start.
 
-1. **Frame capture**: a "before" and an "after" frame per player turn
-   (manual trigger).
+3. **Taken stick** (`change.py`): the region that is stick before and mat after
+   (pieces on one line joined; net loss when a neighbour slid into its place).
 
-2. **Frame alignment** (`align.py`): ORB features + RANSAC homography;
-   the after frame is warped onto the before frame before anything else.
+4. **Movement, stage 1** (`change.py`): normal flow at the stick edges above
+   `change.candidate_displacement_mm` proposes candidate sticks (saturates near
+   2 mm, no error estimate: proposals only).
 
-3. **Stick detection** (`detect.py`): YOLO-OBB proposes sticks (single class,
-   full frame at imgsz 1280, class-agnostic NMS). The confidence threshold
-   depends on the weights and is chosen per model with
-   `scripts/evaluate_sticks.py --conf ...`.
+5. **Movement, stage 2** (`measure.py`): each candidate is extended along its stick
+   (tracked station by station, crossings bridged) to the longest clean stretch;
+   profiles across the stick every 1 mm, gain/offset-normalised 1-D Lucas-Kanade,
+   iterated, robust weighted line fit `shift(s) = a + b*s`. Reported per stick:
+   displacement inside the stretch (never extrapolated), standard error, z,
+   stretch length. Covariance inflated for correlated stations
+   (`measure.correlation_length_mm`, from the null check).
 
-4. **Geometry refinement** (`mat.py`, `refine.py`): a per-frame colour model of
-   the mat separates mat from stick pixels; each proposal is snapped sideways
-   onto the stick, both ends are found where the stick meets the mat (hidden
-   ends are placed with the known length), mostly-mat proposals and duplicates
-   are dropped, the pixel scale is measured from the stick length.
+6. **Verdict** (`turn.py`): camera-tilt allowance subtracted; confirmed when
+   displacement >= `movement.min_displacement_mm` and z >= `movement.min_significance`
+   (both from the null check), weak when only z fails, tilt when only the allowance
+   makes it fail.
 
-5. **Colour** (`colour.py`): CIELAB of the more colourful tip minus the body,
-   nearest class centre of the fitted references; `unknown` if no tip is usable.
-
-6. **Stick matching** (`track.py`): Hungarian algorithm on centroid distance,
-   angle difference and colour class mismatch. Unmatched before-sticks =
-   removed, unmatched after-sticks = new.
-
-7. **Fault judgment** (`judge.py`). The target is the stick that was taken:
-
-   | Sticks that disappeared | Target | Fault |
+   | Taken | Moved (confirmed) | Status |
    |---|---|---|
-   | exactly one | that stick | any matched stick moved |
-   | none | the stick that moved most, if any moved | two or more sticks moved |
-   | two or more | none (`ambiguous_target=True`) | any matched stick moved |
+   | exactly one | none | ok (unclear if weak / tilt / a large unmeasurable stage-1 reading) |
+   | exactly one | one or more | fault |
+   | none | none | unfinished |
+   | none | one or more | fault |
+   | two or more | any | fault |
 
-   A matched stick "moved" when its centre shifted more than
-   `movement.centroid_displacement_px` or it turned more than
-   `movement.angle_change_deg` (interim values). The IoU test is off
-   (`movement.iou_threshold: null`): for a long thin box IoU reacts far below
-   what a box can measure.
+   `checked_fraction`: share of the stick edges on measurable stretches.
+   `combine_cameras`: several cameras of one turn (primary gives taken stick,
+   colour, points; most severe status of the cameras that judged).
 
-8. **Scoring** (`game.py`): points for the target's colour when the turn is not
-   a fault, exactly one stick was removed and the target is not ambiguous;
-   unknown colour scores 0.
+7. **Colour** (`colour.py`): CIELAB of the more colourful tip minus the body,
+   nearest class centre of the fitted references; `unknown` below the confidence
+   floor (scores 0, banner "OK" without points).
+
+8. **Scoring** (`game.py`): points on ok; fault ends the player's turn; unclear and
+   not_judged wait for the players' decision; unfinished keeps the attempt open.
+
+**Photo observation** (not used by the judge): detect (YOLO-OBB proposals) →
+refine (geometry from the pixels, `mat.py`, `refine.py`) → colour, in
+`pipeline.StickObserver`; used by run_inference.py, evaluate_sticks.py,
+semi_auto_label.py and for training.
 
 ### Planned (agreed; details and order in `docs/next_steps.md`)
 
-- **Measure movement in the pixels** (milestone 2): align the two stills, find the
-  taken stick from the pixels, measure every other stick in mm. Built per camera.
-  Replaces the box comparison and `track.py`.
+- **Measure movement in the pixels** (milestone 2): done for one camera (stages 1
+  and 2 above); the per-camera structure exists (`combine_cameras`), no command line
+  for several cameras yet.
 - **Ground truth from Blender** (milestone 3) and **better capture** (milestone 4:
   fixed camera, 4K, markers on the mat).
 - **Live video** (milestone 5): hand mask, movement on every frame, turn detection,
@@ -95,8 +99,8 @@ is measured directly in the pixels (see `docs/next_steps.md`).
   configuration per set. Mixed lengths, mixed sets and automatic recognition of an
   unknown set are rejected.
 
-Do not track sticks by box centres and angles: boxes cannot resolve the movements
-that matter (see `docs/next_steps.md`).
+Do not judge movement by box centres and angles: boxes cannot resolve the movements
+that matter (see `docs/next_steps.md`). The box comparison was removed.
 
 ## Domain Knowledge: Mikado Sticks
 
@@ -126,23 +130,23 @@ sticks; precise geometry comes from refine at full resolution. Train and
 infer on whole frames so that every training box is a whole stick.
 
 ### Challenge 2: Precise movement detection
-Small movements (1-2 mm) can constitute a fault. Frame alignment is critical;
-the current box comparison is interim and is to be replaced by direct pixel
-measurement.
+Small movements (1-2 mm) can constitute a fault. Alignment to a fraction of a
+pixel and a measurement per stick stretch with a standard error (`measure.py`);
+thresholds from the null check (0.30 mm on the 720p hand-held clips).
 
 ### Challenge 3: Hand occlusion
 - Phase 1: before/after frames (hand not in frame)
 - Phase 2: MediaPipe hand segmentation to mask the hand region
 
 ### Challenge 4: Camera instability
-- ORB + RANSAC homography alignment between frames
-- Too few inliers: the alignment is reported as unreliable
+- Sub-pixel alignment of the stills (`align_stills`); a correlation below
+  `fine_alignment.min_correlation` is not judged
+- A tilt of a hand-held camera is allowed for (`turn.fov_deg`): such turns can
+  come out "unclear"
 
 ### Challenge 5: Stick identity across frames
-- Hungarian algorithm on centroid distance (0.4), angle difference (0.3)
-  and colour class (0.3)
-- Unmatched sticks in before = removed; unmatched in after = false
-  positives or previously hidden sticks
+- Not needed: each stick stretch is compared with itself in the aligned stills;
+  the taken stick is the region that was stick before and is mat after
 
 ### Challenge 6: Limited training data and hardware
 Training happens on Google Colab (T4). The dataset is small (68 labelled
@@ -184,7 +188,7 @@ single-class, but `scripts/fit_colours.py` fits the colour references from them.
 - **Python 3.10+**
 - **Ultralytics YOLO** (v26 preferred, v11 as fallback) — OBB task
 - **OpenCV** — frame processing, homography, visualization
-- **NumPy / SciPy** — geometry, Hungarian algorithm
+- **NumPy / SciPy** — geometry, measurement
 - **MediaPipe** — hand segmentation (Phase 2)
 - **CVAT** — annotation tool (external, not part of codebase)
 - **Google Colab** — training (via notebooks/)
@@ -207,11 +211,13 @@ mikado-judge/
 │   ├── mat.py                      # Mat colour model (chromaticity, local grid)
 │   ├── refine.py                   # Geometry refinement of proposals, pixel scale
 │   ├── colour.py                   # Tip colour features and classifier
-│   ├── pipeline.py                 # StickObserver, build_observer, judge_turn
-│   ├── align.py                    # Frame alignment (homography)
-│   ├── track.py                    # Stick matching across frames
-│   ├── judge.py                    # Target and fault rules
-│   ├── game.py                     # Players, turns, scoring
+│   ├── pipeline.py                 # StickObserver, build_observer (photo observation)
+│   ├── stills.py                   # Stills from recorded clips (quiet, hand-free frames)
+│   ├── align.py                    # Sub-pixel still alignment; ORB homography fallback
+│   ├── change.py                   # Taken stick; stage-1 movement candidates (normal flow)
+│   ├── measure.py                  # Stage 2: precise stretch measurement; coverage
+│   ├── turn.py                     # judge_stills, verdict, combine_cameras
+│   ├── game.py                     # Players, turns, scoring from TurnResult
 │   ├── hand_mask.py                # MediaPipe hand masking (Phase 2)
 │   ├── visualize.py                # Debug overlays and result display
 │   └── utils.py                    # OBB geometry helpers
@@ -229,12 +235,14 @@ mikado-judge/
 ## File Details
 
 ### configs/judge.yaml
-Sections: `movement` (interim thresholds, IoU off), `matching`, `alignment`,
-`detection` (confidence threshold per model, input size 1280), `sticks`
-(length 180 mm, width 3 mm, tip 23 mm), `scale` (`px_per_mm: null` = measure
-per frame), `mat`, `refine`, `colour` (`references: configs/colours.yaml`).
-Every length is in mm and converted with the pixel scale. Code defaults equal
-the YAML values (checked by `tests/test_pipeline.py`).
+Sections: `alignment` (ORB fallback), `detection` (confidence threshold per
+model, input size 1280), `sticks` (length 180 mm, width 3 mm, tip 23 mm),
+`scale` (`px_per_mm: null` = measure), `mat`, `refine`, `colour`
+(`references: configs/colours.yaml`), and for the judge `stills`,
+`fine_alignment`, `change`, `turn`, `measure`, `movement` (thresholds from the
+null check, with the rule in the comments). Every length is in mm and converted
+with the pixel scale. Code defaults equal the YAML values (checked by
+`tests/test_pipeline.py` and `tests/test_turn.py`).
 
 ### configs/classes.yaml
 `names` (0 mikado, 1 blue, 2 red, 3 yellow, 4 green), `points` per colour,
@@ -248,16 +256,21 @@ multi-class weights; the class it predicts is ignored downstream);
 
 ### src/mikado/pipeline.py
 `StickObserver.observe(frame)` → `Observation(sticks, px_per_mm, mat)`;
-`build_observer(model, config, colours)`; `judge_turn(...)` → `TurnJudgment`
-(judgment, both observations, alignment).
+`build_observer(model, config, colours)` (photo observation, not the judge).
 
-### src/mikado/judge.py
-`Judge.judge(MatchResult)` → `JudgmentResult(fault, target_stick, moved_sticks,
-all_movements, removed_sticks, new_sticks, ambiguous_target)`; rules in the
-table above.
+### src/mikado/turn.py
+`judge_stills(before, after, config, px_per_mm, classifier, points)` →
+`TurnResult(status, reason, taken, moved_sticks, measured, unmeasured,
+checked_fraction, ...)`; `prepare_turn` / `judge_prepared` (the slow part
+once per turn); `verdict`; `combine_cameras(results, primary)`.
+
+### src/mikado/measure.py
+`find_stretch` (snap a rough line onto its stick, track it), `measure_stretch`
+(LK per station, robust line fit) → `StretchMeasurement(displacement_mm,
+standard_error_mm, z, n_stations, stretch_length_mm, ...)`; `survey_coverage`.
 
 ### src/mikado/game.py
-Players, turns, scoring of `result.target_stick` (see step 8).
+`GameManager.record_result(TurnResult)` (see step 8), `decide`, `pending_decisions`.
 
 ### scripts/evaluate_sticks.py
 The number that matters for a detector: sticks found, false sticks, duplicates,
@@ -269,8 +282,16 @@ Fits `configs/colours.yaml` on the train photos (labels with colour ids).
 
 ### scripts/demo.py
 Image pair (`--before/--after`, `--output`, `--no-show`) or live camera
-(`--camera`); draws matched sticks (green ok, red moved, orange target),
-removed (magenta) and new (cyan) sticks and the verdict.
+(`--camera`, keys b / a); `judge_stills`, draws the taken stick (green) and the
+moved sticks (red confirmed, amber weak / tilt) with the verdict.
+
+### scripts/evaluate_judge.py
+CSV `before_image, after_image, expected_fault[, max_move_mm, kinds]`; confusion
+matrix (unclear / not_judged separate), detection rate by movement size and kind.
+
+### scripts/judge_video.py
+Recorded clips of one game → stills → `judge_prepared` per turn; summary, pictures,
+reel, slides; `--null-check` gives the thresholds.
 
 ### notebooks/train.ipynb — training defaults
 - model: `BASE_MODEL = 'yolo26s-obb.pt'`, `single_cls=True` (label files keep
@@ -292,7 +313,7 @@ removed (magenta) and new (cyan) sticks and the verdict.
 ## Code Style and Conventions
 
 - Use type hints everywhere
-- Dataclasses for Stick, JudgmentResult, GameState
+- Dataclasses for Stick, TurnResult, GameState
 - All thresholds and parameters come from configs/judge.yaml — no magic numbers
 - Logging with Python's logging module, not print()
 - All scripts use argparse with --help
@@ -315,8 +336,8 @@ The project is "done" for Phase 1 when:
 3. prepare_dataset.py can build a training-ready dataset
 4. train.ipynb can train a YOLO-OBB model on Colab
 5. run_inference.py can run the trained model on a new image/video
-6. The full pipeline works: given before + after images and a trained
-   model, the system correctly identifies whether a fault occurred
+6. The full pipeline works: given before + after images, the system
+   correctly identifies whether a fault occurred
 7. demo.py provides a visual demonstration of the system
 8. All core modules have basic unit tests
 9. lines_to_obb.py correctly converts CVAT polyline annotations to YOLO-OBB labels

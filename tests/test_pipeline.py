@@ -11,11 +11,8 @@ import yaml
 
 from mikado.colour import ColourClassifier, tip_features
 from mikado.detect import Stick
-from mikado.align import FrameAligner
-from mikado.judge import Judge
-from mikado.pipeline import StickObserver, build_observer, judge_turn
+from mikado.pipeline import StickObserver, build_observer
 from mikado.refine import StickRefiner
-from mikado.track import StickMatcher
 from tests.helpers import CLASS_NAMES, PX_PER_MM, SceneStick, perturb, render_scene
 
 REPO = Path(__file__).resolve().parent.parent
@@ -33,16 +30,6 @@ class FakeDetector:
         self.calls += 1
         assert frame.dtype == np.uint8
         return list(self.proposals)
-
-
-class SequenceDetector:
-    """Returns the given proposal lists one call after the other (before, then after)."""
-
-    def __init__(self, *proposals: list[Stick]) -> None:
-        self.proposals = list(proposals)
-
-    def detect(self, frame: np.ndarray) -> list[Stick]:
-        return list(self.proposals.pop(0))
 
 
 SCENE = [
@@ -113,46 +100,6 @@ def test_code_defaults_equal_judge_yaml() -> None:
     assert RefineConfig.from_config(config) == RefineConfig()
     assert MatConfig.from_config(config) == MatConfig()
     assert replace(ColourConfig.from_config(config), references=None) == ColourConfig()
-    assert vars(Judge.from_config(config)) == vars(Judge())
     for key in ("refine", "mat", "colour"):
         unknown = set(config[key]) - set({"refine": RefineConfig, "mat": MatConfig, "colour": ColourConfig}[key].__dataclass_fields__)
         assert not unknown, f"{key}: keys not read by the code: {unknown}"
-
-
-def _judge_pair(classifier: ColourClassifier, after_scene: list[SceneStick]):
-    """Render before (SCENE) and after with the same mat and noise, propose every
-    stick like a detector would and judge the turn with the shared pipeline function."""
-    before_image = render_scene(SCENE, seed=40)
-    after_image = render_scene(after_scene, seed=40)
-    detector = SequenceDetector([perturb(s, shorten=0.1, rotate_deg=0.5) for s in SCENE],
-                                [perturb(s, shorten=0.1, rotate_deg=-0.5) for s in after_scene])
-    observer = StickObserver(detector, StickRefiner(), classifier)
-    return judge_turn(before_image, after_image, observer, FrameAligner(), StickMatcher(), Judge())
-
-
-def _centre(stick: Stick) -> np.ndarray:
-    return np.mean(stick.endpoints, axis=0)
-
-
-def test_judge_turn_legal_removal(classifier) -> None:
-    taken = SCENE[1]
-    turn = _judge_pair(classifier, [SCENE[0], SCENE[2], SCENE[3]])
-    result = turn.result
-    assert len(turn.before.sticks) == len(SCENE) and len(turn.after.sticks) == len(SCENE) - 1
-    assert not result.fault
-    assert not result.ambiguous_target
-    assert result.target_stick is not None
-    assert np.linalg.norm(_centre(result.target_stick) - (taken.p1 + taken.p2) / 2) < 3.0
-    assert result.target_stick.class_name == taken.colour == "red"
-
-
-def test_judge_turn_removal_and_a_3mm_push_is_a_fault(classifier) -> None:
-    pushed = SCENE[2]
-    shift = np.array([0.0, 3.0 * PX_PER_MM])                       # 3 mm sideways
-    after = [SCENE[0], SceneStick(pushed.p1 + shift, pushed.p2 + shift, pushed.colour), SCENE[3]]   # red taken
-    result = _judge_pair(classifier, after).result
-    assert result.fault
-    assert result.target_stick.class_name == "red"
-    (moved,) = result.moved_sticks
-    assert moved.before.class_name == "yellow"
-    assert moved.centroid_displacement_px == pytest.approx(3.0 * PX_PER_MM, abs=1.5)

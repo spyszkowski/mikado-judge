@@ -9,13 +9,15 @@ Inputs are the before-still and the after-still warped onto it
   pieces that lie on one line are collected into one candidate. A candidate is
   a taken stick when it is about one stick wide and not longer than a stick.
   Thin slivers along a stick that merely shifted sideways are too narrow.
-- **Movement** of the remaining sticks is measured as *normal flow*: at an edge
-  the brightness difference between the stills divided by the edge gradient is
-  the displacement across the edge, in pixels. Only pixels on or next to a stick
-  (in either still) are used, outside the footprint of the taken sticks and inside
-  the valid mask. Pixels above the threshold are grouped into segments along
-  sticks; a segment needs a minimum length, so noise speckles and the soft
-  shading of the cloth (weak gradients, not stick-shaped) are not reported.
+- **Movement candidates** (stage 1) of the remaining sticks come from the *normal
+  flow*: at an edge the brightness difference between the stills divided by the
+  edge gradient is the displacement across the edge, in pixels. Only pixels on or
+  next to a stick (in either still) are used, outside the footprint of the taken
+  sticks and inside the valid mask. Pixels above ``candidate_displacement_mm`` are
+  grouped into segments along sticks; a segment needs a minimum length, so noise
+  speckles and the soft shading of the cloth are not proposed. This one linear step
+  saturates near 2 mm and has no error estimate: it only proposes where to look.
+  Stage 2 (``mikado.measure``, called from ``mikado.turn``) measures each candidate.
 - **Pixel scale** from the sticks of the before-still with the known length
   (isolated sticks, and taken sticks with two clean ends), unless configured.
 
@@ -74,7 +76,8 @@ class ChangeConfig:
     min_gradient: float = 6.0
     edge_margin_mm: float = 1.0
     footprint_margin_mm: float = 1.5
-    threshold_mm: float = 1.04
+    candidate_displacement_mm: float = 0.2
+    unmeasured_unclear_mm: float = 1.04
     min_segment_mm: float = 8.0
     segment_join_px: int = 2
     mat: MatConfig = field(default_factory=MatConfig)
@@ -124,7 +127,7 @@ class TakenStick:
 
 @dataclass
 class MovedSegment:
-    """A stretch of stick edge that moved between the stills.
+    """A stretch of stick edge whose normal flow is above the candidate threshold.
 
     Attributes:
         p1, p2: Ends of the segment (before-still coordinates, pixels).
@@ -497,17 +500,28 @@ def displacement_map(
     sticks = (masks.nonmat_before | masks.nonmat_after).astype(np.uint8)
     r = max(1, int(round(cfg.edge_margin_mm * px_per_mm)))
     sticks = cv2.dilate(sticks, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
-    footprint = np.zeros(gb.shape, np.uint8)
+    footprint = taken_footprint(gb.shape, taken, px_per_mm, cfg)
+    usable = sticks & masks.valid & (grad >= cfg.min_gradient) & ~footprint
+    return DisplacementMap((disp_px / px_per_mm).astype(np.float32), usable)
+
+
+def taken_footprint(
+    shape: tuple[int, ...], taken: list[TakenStick], px_per_mm: float, config: ChangeConfig | None = None
+) -> np.ndarray:
+    """Boolean mask of where the taken sticks lay, widened by ``footprint_margin_mm``
+    (round caps: the ends shift along the axis too). A taken stick seen shorter than a
+    stick is extended along its line at the ends that are not clean."""
+    cfg = config or ChangeConfig()
+    footprint = np.zeros(shape[:2], np.uint8)
     margin = cfg.footprint_margin_mm * px_per_mm
     nominal = cfg.length_mm * px_per_mm
     for t in taken:
         p1, p2 = _extended_ends(t, nominal)
         thickness = max(1, int(round(t.width_px + 2 * margin)))
         cv2.line(footprint, _pt(p1), _pt(p2), 1, thickness=thickness)
-        for p in (p1, p2):     # round caps: the ends shift along the axis too
+        for p in (p1, p2):
             cv2.circle(footprint, _pt(p), int(round(thickness / 2 + margin)), 1, -1)
-    usable = sticks & masks.valid & (grad >= cfg.min_gradient) & (footprint == 0)
-    return DisplacementMap((disp_px / px_per_mm).astype(np.float32), usable)
+    return footprint > 0
 
 
 def group_segments(
@@ -550,7 +564,7 @@ def group_segments(
     return out
 
 
-def measure_movement(
+def movement_candidates(
     before_bgr: np.ndarray,
     aligned_after_bgr: np.ndarray,
     masks: ChangeMasks,
@@ -558,17 +572,18 @@ def measure_movement(
     taken: list[TakenStick],
     config: ChangeConfig | None = None,
 ) -> list[MovedSegment]:
-    """Segments of the remaining sticks that moved more than ``threshold_mm``."""
+    """Stage 1: segments of the remaining sticks whose normal flow is above
+    ``candidate_displacement_mm`` (proposals for ``mikado.measure``)."""
     cfg = config or ChangeConfig()
     dmap = displacement_map(before_bgr, aligned_after_bgr, masks, px_per_mm, taken, cfg)
-    return group_segments(dmap, cfg.threshold_mm, px_per_mm, cfg)
+    return group_segments(dmap, cfg.candidate_displacement_mm, px_per_mm, cfg)
 
 
 def largest_reading(dmap: DisplacementMap, px_per_mm: float, config: ChangeConfig | None = None,
                     resolution_mm: float = 0.005) -> float:
-    """The largest displacement (mm) that still forms a segment of the minimum length:
-    the smallest threshold at which ``group_segments`` reports nothing (bisection).
-    This is the number the null check reports and the threshold is based on."""
+    """The largest stage-1 reading (mm) that still forms a segment of the minimum
+    length: the smallest threshold at which ``group_segments`` reports nothing
+    (bisection). Reported for comparison with the first version of the judge."""
     cfg = config or ChangeConfig()
     values = dmap.displacement_mm[dmap.usable]
     if values.size == 0:

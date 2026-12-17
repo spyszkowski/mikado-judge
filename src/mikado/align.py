@@ -1,5 +1,5 @@
-"""Frame alignment: ORB features + homography (``FrameAligner``, interim box judge) and
-sub-pixel ECC alignment of two stills (``align_stills``, pixel-based judge)."""
+"""Frame alignment: sub-pixel alignment of two stills (``align_stills``, used by the
+turn judge) and ORB features + homography (``FrameAligner``, its fallback start)."""
 
 from __future__ import annotations
 

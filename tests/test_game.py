@@ -1,81 +1,83 @@
-"""Tests for scoring in the game state (mikado.game)."""
+"""Game flow and scoring from judged turns (mikado.game with mikado.turn.TurnResult)."""
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 
-from mikado.detect import UNKNOWN_CLASS_ID, UNKNOWN_CLASS_NAME
-from mikado.game import GameManager
-from mikado.judge import Judge, JudgmentResult
-from mikado.track import StickMatcher
-from tests.helpers import make_stick
+from mikado.game import GameManager, TurnPhase
+from mikado.turn import TakenInfo, TurnResult
 
 POINTS = {"mikado": 20, "blue": 10, "red": 5, "yellow": 2, "green": 3}
 
 
-def _play(result: JudgmentResult, points: dict[str, int] = POINTS) -> GameManager:
-    game = GameManager(["Ann", "Bob"], points)
+def _result(status: str, colour: str = "blue", points: int = 10, taken: int = 1) -> TurnResult:
+    sticks = [TakenInfo((0.0, 0.0), (360.0, 0.0), 180.0, 3.0, 1, (True, True), colour=colour,
+                        classifier_colour=colour, colour_confidence=0.8, points=points)
+              for _ in range(taken)]
+    return TurnResult(status, f"{status} for the test", taken=sticks)
+
+
+def _game() -> GameManager:
+    game = GameManager(["Ann", "Bob"], POINTS)
     game.start_turn()
-    game.record_judgment(result)
     return game
 
 
-def _judge(before, after) -> JudgmentResult:
-    return Judge().judge(StickMatcher().match(before, after))
-
-
-def _same(sticks):
-    return [make_stick(cx=s.centroid[0], cy=s.centroid[1], angle_deg=s.angle,
-                       class_id=s.class_id, class_name=s.class_name) for s in sticks]
-
-
-def test_clean_removal_scores_the_target_colour(before_sticks) -> None:
-    result = _judge(before_sticks, _same(before_sticks[:1] + before_sticks[2:]))   # blue taken
-    game = _play(result)
+def test_ok_scores_the_colour_and_the_player_goes_on() -> None:
+    game = _game()
+    record = game.record_result(_result("ok"))
     assert game.state.players[0].score == 10
-    turn = game.state.players[0].turns[0]
-    assert turn.removed_stick_class == "blue"
-    assert turn.points_scored == 10
+    assert record.points_scored == 10 and record.removed_stick_class == "blue"
+    assert game.state.current_player.name == "Ann"           # a player continues after a legal take
+    assert game.state.phase == TurnPhase.WAITING_FOR_BEFORE
 
 
-def test_scores_target_stick_not_first_removed() -> None:
-    """Points follow ``target_stick``; ``removed_sticks[0]`` is not consulted."""
-    red, blue = make_stick(class_id=2, class_name="red"), make_stick(cx=300, class_id=1, class_name="blue")
-    result = JudgmentResult(fault=False, target_stick=blue, moved_sticks=[], all_movements=[],
-                            removed_sticks=[red], new_sticks=[])
-    assert _play(result).state.players[0].score == 10
-
-
-def test_fault_scores_nothing(before_sticks, after_sticks_fault) -> None:
-    result = _judge(before_sticks, after_sticks_fault)
-    assert result.fault
-    game = _play(result)
+def test_ok_with_unknown_colour_scores_zero() -> None:
+    game = _game()
+    game.record_result(_result("ok", colour="unknown", points=0))
     assert game.state.players[0].score == 0
-    assert game.state.players[0].turns[0].removed_stick_class is None
+    assert game.state.players[0].turns[0].removed_stick_class == "unknown"
 
 
-def test_two_removed_scores_nothing(before_sticks) -> None:
-    result = _judge(before_sticks, _same(before_sticks[2:]))
-    assert result.ambiguous_target and not result.fault
-    assert _play(result).state.players[0].score == 0
+def test_fault_scores_nothing_and_ends_the_players_turn() -> None:
+    game = _game()
+    record = game.record_result(_result("fault"))
+    assert game.state.players[0].score == 0 and record.points_scored == 0
+    assert game.state.current_player.name == "Bob"
 
 
-def test_nothing_removed_scores_nothing(before_sticks) -> None:
-    moved = [make_stick(cx=before_sticks[0].centroid[0] + 20, cy=before_sticks[0].centroid[1],
-                        class_id=0, class_name="mikado")] + _same(before_sticks[1:])
-    result = _judge(before_sticks, moved)
-    assert not result.fault and result.target_stick is before_sticks[0]
-    assert _play(result).state.players[0].score == 0
-
-
-@pytest.mark.parametrize("points", [POINTS, {**POINTS, UNKNOWN_CLASS_NAME: 7}])
-def test_unknown_colour_scores_zero(before_sticks, points) -> None:
-    before = [replace(before_sticks[0], class_id=UNKNOWN_CLASS_ID, class_name=UNKNOWN_CLASS_NAME),
-              *before_sticks[1:]]
-    result = _judge(before, _same(before_sticks[1:]))
-    assert result.target_stick is before[0] and not result.fault
-    game = _play(result, points)
+@pytest.mark.parametrize("status", ["unclear", "not_judged"])
+def test_unclear_and_not_judged_change_nothing_and_wait_for_the_players(status) -> None:
+    game = _game()
+    record = game.record_result(_result(status))
     assert game.state.players[0].score == 0
-    assert game.state.players[0].turns[0].removed_stick_class == UNKNOWN_CLASS_NAME
+    assert game.state.current_player.name == "Ann"
+    assert record.needs_decision and game.pending_decisions() == [record]
+
+
+def test_players_decide_an_unclear_turn() -> None:
+    game = _game()
+    record = game.record_result(_result("unclear", colour="red", points=5))
+    game.decide(record, fault=False)
+    assert game.state.players[0].score == 5 and record.decided == "ok"
+    assert game.pending_decisions() == []
+    game.start_turn()
+    second = game.record_result(_result("unclear"))
+    game.decide(second, fault=True)
+    assert game.state.players[0].score == 5 and game.state.current_player.name == "Bob"
+
+
+def test_unfinished_keeps_the_turn_open() -> None:
+    game = _game()
+    game.record_result(TurnResult("unfinished", "nothing taken"))
+    assert game.state.phase == TurnPhase.WAITING_FOR_AFTER
+    assert game.state.current_turn is not None and game.state.players[0].turns == []
+    game.record_result(_result("ok", colour="green", points=3))
+    assert game.state.players[0].score == 3 and len(game.state.players[0].turns) == 1
+
+
+def test_points_follow_the_judge_not_the_colour_table() -> None:
+    """The points come with the TurnResult (0 below the colour confidence floor)."""
+    game = _game()
+    game.record_result(_result("ok", colour="blue", points=0))
+    assert game.state.players[0].score == 0

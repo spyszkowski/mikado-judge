@@ -1,22 +1,5 @@
-# Movement detection. INTERIM: movement is judged by comparing the boxes of the
-# refined before/after observations; a later milestone replaces this with direct
-# pixel measurement. The two thresholds below are interim values, not tuned.
-movement:
-  centroid_displacement_px: 8    # interim: flag if the box centre moved more than this (pixels)
-  angle_change_deg: 1.5          # interim: flag if the box turned more than this (degrees)
-  # IoU test switched off (null). For a 1777 x 28 px stick box IoU < 0.85 already
-  # fires at a 0.23 mm sideways shift, a 0.29 deg turn or a 15% difference in box
-  # length -- below what a box can deliver. A number enables it (flag below this IoU).
-  iou_threshold: null
-
-# Stick matching parameters
-matching:
-  max_centroid_distance_px: 50   # don't match sticks further apart than this
-  centroid_weight: 0.4           # weight in cost matrix
-  angle_weight: 0.3
-  class_weight: 0.3
-
-# Frame alignment
+# ORB + RANSAC homography (mikado.align.FrameAligner): the fallback start of the
+# still alignment when ECC does not converge.
 alignment:
   min_features: 20               # minimum ORB features for reliable alignment
   ransac_threshold: 5.0          # RANSAC reprojection threshold
@@ -180,12 +163,16 @@ change:
   min_gradient: 6.0              # pixel floor: edge gradient (grey levels / px) below which no reading is taken
   edge_margin_mm: 1.0            # readings within this distance of a stick (before or after)
   footprint_margin_mm: 1.5       # readings this far around the taken sticks are not used
-  # Movement threshold. Rule: 1.5 times the largest reading of the null check
-  # (scripts/judge_video.py --null-check: the two halves of every quiet hand-free segment of
-  # >= 16 frames, nothing moved). Measured on the 11 clips (14 pairs, all "unfinished"):
-  # largest reading 1.354 px (clip 100858, end segment) = 0.691 mm at the game scale 1.959 px/mm
-  # -> 1.5 * 0.691 = 1.04 mm. Legal-looking turns of the game read 0.17-0.56 mm.
-  threshold_mm: 1.04
+  # Stage 1 of the movement measurement: the normal flow above this proposes a candidate
+  # stick for stage 2 (section measure). It only proposes; it must stay below
+  # movement.min_displacement_mm so that a movement at that threshold is proposed even when
+  # the normal flow reads it a third low. Rule: 2/3 of movement.min_displacement_mm (rounded).
+  candidate_displacement_mm: 0.2
+  # A candidate on which stage 2 finds no clean stretch (e.g. a stick that touched the taken one
+  # along its length) cannot be measured. If its stage-1 reading is at least this, the turn is
+  # "unclear" (stage 1 alone has no error estimate and never makes a fault). Rule of the first
+  # version: 1.5 x the largest stage-1 reading of the null check (0.691 mm, 14 pairs) = 1.04 mm.
+  unmeasured_unclear_mm: 1.04
   min_segment_mm: 8.0            # a moved segment is at least this long (noise speckles are shorter)
   segment_join_px: 2             # pixels above the threshold this close are one segment
 
@@ -194,11 +181,64 @@ turn:
   classes: configs/classes.yaml  # points per colour (path relative to the repo root)
   min_colour_confidence: 0.3     # show a colour (and points) only above this classifier margin ...
   max_colour_distance: 3.0       #   ... and within this normalised distance of the class centre
-  # "unclear" instead of "fault" when the evidence is doubtful (see mikado.turn):
   fov_deg: 65.0                  # horizontal field of view of the camera (focal length for the tilt allowance)
-  min_confirmed_length_mm: 20.0  # confirmed movement shorter than this in total ...
-  strong_factor: 1.5             #   ... and nowhere above this many times the threshold is weak evidence
-  merge_angle_deg: 5.0           # moved segments within this angle ...
-  merge_offset_mm: 4.0           #   ... and this distance of one line are one moved stick
-  saturation_mm: 2.0             # the edge measurement saturates above about this (synthetic: 3 mm reads 1.9):
-                                 #   larger readings are reported as "at least"
+  merge_angle_deg: 5.0           # candidate segments within this angle ...
+  merge_offset_mm: 4.0           #   ... and this distance of one line are one candidate stick
+
+# Stage 2: precise measurement of a stick stretch (mikado.measure): profiles across the
+# stick at stations along it, 1-D Lucas-Kanade per station, robust line fit along the stick.
+measure:
+  station_step_mm: 1.0           # distance between the profiles along the stick
+  sample_step_px: 0.5            # pixel floor: sample spacing across the stick
+  profile_margin_mm: 1.5         # a profile reaches this far beyond each stick edge
+  foreign_guard_mm: 0.5          # another edge farther than this outside the stick edges ...
+  foreign_gradient_ratio: 0.5    #   ... and at least this share of the stick's edge gradient: crossed, not used
+  min_step_balance: 0.5          # brightness step stick -> side on one side below this share of the other side:
+                                 #   a touching stick of the same wood lies there (crossed, not used)
+  min_edge_balance: 0.4          # the weaker stick edge at least this share of the stronger (a seam to a
+                                 #   touching stick is much weaker than an edge to the mat)
+  min_edge_gradient: 6.0         # pixel floor: both stick edges at least this steep (grey levels / px)
+  min_pair_width: 0.6            # the two edges 0.6 .. 1.5 stick widths apart
+  max_pair_width: 1.5
+  centre_search_mm: 1.5          # the stick centre is searched this far from the line while extending
+  find_search_mm: 4.0            # ... and this far from a candidate (it may lie on the edge where the stick went)
+  search_mm: 6.0                 # movements up to this size are found (coarse correlation search)
+  centre_degree: 2               # the stick centre line follows a polynomial of this degree (sticks bow)
+  max_iterations: 12             # Lucas-Kanade iterations ...
+  stop_px: 0.003                 #   ... until the update is below this (px)
+  huber_k: 1.5                   # robust line fit along the stick (Huber constant)
+  # Neighbouring stations are correlated (interpolation, 8 px compression blocks, a little bow):
+  # the covariance is multiplied by correlation_length_mm / station_step_mm. Rule: 1 + 2 x the sum
+  # of the residual autocorrelations along the stick up to the lag where it falls below 0.1.
+  # Measured on the null pairs (206 stretches with >= 30 stations; lags 1..7 mm: 0.50, 0.33, 0.25,
+  # 0.29, 0.26, 0.15, 0.12; lag 8: 0.08): 1 + 2 x 1.903 = 4.8.
+  correlation_length_mm: 4.8
+  noise_grey: 1.0                # noise of one still (about 1 grey level after averaging): floor of the residual scale
+  min_stations: 5                # a measurable stretch has at least this many clean stations ...
+  min_stretch_mm: 5.0            #   ... spread over at least this length
+  max_gap_mm: 2.0                # extending a candidate: mat (stick end) longer than this stops it ...
+  max_bridge_mm: 15.0            #   ... and crossed / blocked / hidden stations over a longer distance too
+  track_tolerance_mm: 0.5        # tracking a stick: an edge pair farther than this from the predicted centre
+                                 #   belongs to another stick (parallel neighbours lie one width = 3 mm away)
+  track_window_mm: 20.0          # the centre is predicted from the stations accepted over this length ...
+  track_chunk_mm: 8.0            #   ... and this far ahead at a time
+  length_tolerance: 0.08         # a stretch is never longer than a stick (1 + this)
+  seed_coherence: 0.8            # coverage: stick edges with one clear direction (structure tensor) ...
+  seed_window_mm: 2.0            #   ... over this window ...
+  seed_angle_deg: 15.0           #   ... split into direction bins of this width give the stretches to look at
+
+# When a measured stick counts as moved (mikado.turn). Rule, from the null check
+# (scripts/judge_video.py --null-check: two halves of every quiet hand-free segment of >= 16
+# frames, nothing happened; every measurable stretch of every pair is measured):
+#   min_significance    = 1.5 x the largest null z;
+#   min_displacement_mm = 1.5 x the largest null displacement (over all null stretches).
+# With both maxima no null stretch reaches either threshold. Measured on the 11 clips (14 pairs,
+# all "unfinished"; scale per pair, mostly the 2.0 px/mm fallback): largest displacement 0.195 mm
+# (100946 end), largest z 48.2 (100858 end) -> 1.5 x 0.195 = 0.293 -> 0.30 mm (rounded up to
+# 0.01 mm); 1.5 x 48.2 = 72.3.
+# (The first version's stage-1 threshold was 1.04 mm.)
+# Confirmed = displacement - tilt allowance >= min_displacement_mm and its z >= min_significance;
+# weak (unclear) = the displacement passes but z does not.
+movement:
+  min_displacement_mm: 0.30
+  min_significance: 72.3

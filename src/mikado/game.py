@@ -1,4 +1,16 @@
-"""Game state management for Mikado Judge."""
+"""Game state for Mikado Judge: players, turns and scores from judged turns.
+
+A player keeps taking sticks until a fault. Every judged attempt is a
+``TurnRecord`` that holds the ``mikado.turn.TurnResult``:
+
+| Status       | Effect |
+|--------------|--------|
+| ``ok``       | the colour points (``TurnResult.points``: 0 when the colour reading is not confident); the player goes on |
+| ``fault``    | no points; the player's turn ends, the next player follows |
+| ``unclear``  | nothing changes; recorded for the players to decide (``decide``) |
+| ``not_judged`` | nothing changes; recorded for the players to decide |
+| ``unfinished`` | nothing was taken: the attempt stays open (judge it again later) |
+"""
 
 from __future__ import annotations
 
@@ -7,28 +19,34 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 
-from mikado.detect import UNKNOWN_CLASS_ID, Stick
-from mikado.judge import JudgmentResult
+from mikado.turn import (
+    STATUS_FAULT, STATUS_NOT_JUDGED, STATUS_OK, STATUS_UNCLEAR, STATUS_UNFINISHED, UNKNOWN_COLOUR, TurnResult,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class TurnPhase(Enum):
     """Phases within a single player turn."""
-    WAITING_FOR_BEFORE = auto()   # Waiting for the player to signal they're ready
-    WAITING_FOR_AFTER = auto()    # Before captured; waiting for after the move
-    JUDGING = auto()              # Running detection and judgment
-    COMPLETE = auto()             # Turn result is available
+    WAITING_FOR_BEFORE = auto()   # waiting for the before-still
+    WAITING_FOR_AFTER = auto()    # before captured; waiting for the after-still
+    COMPLETE = auto()             # the attempt is judged
 
 
 @dataclass
 class TurnRecord:
-    """Record of a single player turn."""
+    """One judged attempt of a player.
+
+    ``needs_decision`` is True for ``unclear`` and ``not_judged`` until the players
+    decide (``GameManager.decide``); ``decided`` holds their decision.
+    """
     player_id: int
     turn_number: int
-    result: JudgmentResult | None = None
+    result: TurnResult | None = None
     removed_stick_class: str | None = None
     points_scored: int = 0
+    needs_decision: bool = False
+    decided: str | None = None
 
 
 @dataclass
@@ -56,32 +74,25 @@ class GameState:
 
 
 class GameManager:
-    """Manages the flow of a Mikado game.
-
-    Tracks players, turns, and scoring. Coordinates the
-    capture → judge → score → next_turn cycle.
+    """Flow of a Mikado game: ``start_turn`` -> ``record_result`` (-> ``decide``).
 
     Args:
         player_names: Names of players (2 or more).
-        points_config: Mapping from class name to point value.
+        points_config: Mapping from colour name to points (only used by ``decide``,
+            when the players accept an unclear turn; the judge's points come with
+            the ``TurnResult``).
     """
 
-    def __init__(
-        self,
-        player_names: list[str],
-        points_config: dict[str, int] | None = None,
-    ) -> None:
+    def __init__(self, player_names: list[str], points_config: dict[str, int] | None = None) -> None:
         if len(player_names) < 2:
             raise ValueError("At least 2 players required")
         self.points_config: dict[str, int] = points_config or {}
-        self.state = GameState(
-            players=[Player(player_id=i, name=name) for i, name in enumerate(player_names)]
-        )
+        self.state = GameState(players=[Player(player_id=i, name=name) for i, name in enumerate(player_names)])
         logger.info("Game started with players: %s", player_names)
 
     @classmethod
     def from_config(cls, player_names: list[str], config: dict[str, Any]) -> "GameManager":
-        """Create a GameManager loading point values from classes.yaml data."""
+        """Create a GameManager with the point values of classes.yaml data."""
         return cls(player_names=player_names, points_config=config.get("points", {}))
 
     # ------------------------------------------------------------------
@@ -89,61 +100,69 @@ class GameManager:
     # ------------------------------------------------------------------
 
     def start_turn(self) -> None:
-        """Begin a new turn for the current player."""
+        """Begin a new attempt of the current player (before-still taken)."""
         if self.state.game_over:
             raise RuntimeError("Game is over")
         self.state.turn_number += 1
-        self.state.current_turn = TurnRecord(
-            player_id=self.state.current_player.player_id,
-            turn_number=self.state.turn_number,
-        )
+        self.state.current_turn = TurnRecord(player_id=self.state.current_player.player_id,
+                                             turn_number=self.state.turn_number)
         self.state.phase = TurnPhase.WAITING_FOR_AFTER
-        logger.info(
-            "Turn %d started: %s", self.state.turn_number, self.state.current_player.name
-        )
+        logger.info("Turn %d started: %s", self.state.turn_number, self.state.current_player.name)
 
-    def record_judgment(self, result: JudgmentResult) -> None:
-        """Record the judgment for the current turn and update scores."""
-        if self.state.current_turn is None:
+    def record_result(self, result: TurnResult) -> TurnRecord:
+        """Record the judged attempt (see the module docstring for the effect of each status)."""
+        turn = self.state.current_turn
+        if turn is None:
             raise RuntimeError("No turn in progress — call start_turn() first")
-
-        self.state.current_turn.result = result
-        self.state.phase = TurnPhase.JUDGING
-
-        if self._scores(result):
-            taken = result.target_stick
-            class_name = taken.class_name
-            unknown = taken.class_id == UNKNOWN_CLASS_ID
-            points = 0 if unknown else self.points_config.get(class_name, 0)
-            self.state.current_turn.removed_stick_class = class_name
-            self.state.current_turn.points_scored = points
-            self.state.current_player.score += points
-            logger.info(
-                "%s scored %d points (removed %s)",
-                self.state.current_player.name, points, class_name,
-            )
-        elif result.fault:
-            logger.info("%s: FAULT — turn ends, no points", self.state.current_player.name)
-
-        self.state.current_player.turns.append(self.state.current_turn)
+        player = self.state.current_player
+        turn.result = result
+        if result.status == STATUS_UNFINISHED:
+            logger.info("%s: nothing taken yet; the attempt stays open", player.name)
+            return turn                                 # phase stays WAITING_FOR_AFTER
+        if result.taken:
+            turn.removed_stick_class = result.taken[0].colour
+        if result.status == STATUS_OK:
+            turn.points_scored = result.points
+            player.score += result.points
+            logger.info("%s scored %d points (%s)", player.name, result.points, turn.removed_stick_class)
+        elif result.status in (STATUS_UNCLEAR, STATUS_NOT_JUDGED):
+            turn.needs_decision = True
+            logger.info("%s: %s — the players decide (%s)", player.name, result.status, result.reason)
+        player.turns.append(turn)
         self.state.phase = TurnPhase.COMPLETE
+        if result.status == STATUS_FAULT:
+            logger.info("%s: FAULT — turn ends, no points", player.name)
+            self.next_turn()
+        else:
+            self.state.current_turn = None
+            self.state.phase = TurnPhase.WAITING_FOR_BEFORE
+        return turn
 
-    @staticmethod
-    def _scores(result: JudgmentResult) -> bool:
-        """A turn scores when it is not a fault and exactly one stick, the
-        unambiguous target, was removed."""
-        return (
-            not result.fault
-            and len(result.removed_sticks) == 1
-            and not result.ambiguous_target
-            and result.target_stick is not None
-        )
+    def decide(self, turn: TurnRecord, fault: bool) -> None:
+        """The players' decision on an ``unclear`` / ``not_judged`` attempt of the
+        current player: a fault ends the player's turn; otherwise the taken stick
+        scores its colour points (0 when unknown)."""
+        if not turn.needs_decision:
+            raise ValueError("this attempt needs no decision")
+        turn.needs_decision = False
+        turn.decided = STATUS_FAULT if fault else STATUS_OK
+        player = self.state.players[turn.player_id]
+        if fault:
+            if player is self.state.current_player:
+                self.next_turn()
+            return
+        colour = turn.removed_stick_class
+        if colour and colour != UNKNOWN_COLOUR:
+            turn.points_scored = int(self.points_config.get(colour, 0))
+            player.score += turn.points_scored
+
+    def pending_decisions(self) -> list[TurnRecord]:
+        """Attempts that wait for the players' decision."""
+        return [t for p in self.state.players for t in p.turns if t.needs_decision]
 
     def next_turn(self) -> None:
         """Advance to the next player's turn."""
-        self.state.current_player_index = (
-            self.state.current_player_index + 1
-        ) % len(self.state.players)
+        self.state.current_player_index = (self.state.current_player_index + 1) % len(self.state.players)
         self.state.current_turn = None
         self.state.phase = TurnPhase.WAITING_FOR_BEFORE
         logger.info("Next player: %s", self.state.current_player.name)
@@ -152,10 +171,7 @@ class GameManager:
         """End the game and return players sorted by score (descending)."""
         self.state.game_over = True
         ranked = sorted(self.state.players, key=lambda p: p.score, reverse=True)
-        logger.info(
-            "Game over. Winner: %s with %d points",
-            ranked[0].name, ranked[0].score,
-        )
+        logger.info("Game over. Winner: %s with %d points", ranked[0].name, ranked[0].score)
         return ranked
 
     def scoreboard(self) -> str:

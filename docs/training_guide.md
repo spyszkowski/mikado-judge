@@ -184,7 +184,7 @@ The homography requires texture in the background (table surface).
 If the table is plain white/black, add a patterned cloth underneath.
 
 ### Judge gives many false faults
-Movement is still judged by comparing the refined boxes of the two photos
-(interim). `movement.centroid_displacement_px` and `movement.angle_change_deg`
-in `configs/judge.yaml` are interim thresholds; run `evaluate_judge.py` on
-labelled before/after pairs before changing them.
+The judge (`mikado.turn.judge_stills`) does not use the detector; its thresholds
+(`movement.min_displacement_mm`, `movement.min_significance`) come from the null check
+of `scripts/judge_video.py --null-check` on recordings of the camera in use. Re-run it
+for a new camera, and `scripts/evaluate_judge.py` on labelled before/after stills.
