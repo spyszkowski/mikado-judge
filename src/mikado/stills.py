@@ -29,6 +29,7 @@ import cv2
 import numpy as np
 
 from mikado.mat import MatConfig, chromaticity, estimate_mat, mat_distance
+from mikado.scale import DEFAULT_ASSUMED_PX_PER_MM, capture_scale
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,6 @@ class StillsConfig:
     min_frames: int = 4
     guard_frames: int = 2
     hand_width: int = 640
-    assumed_px_per_mm: float = 2.0
     hand_min_radius_mm: float = 16.0
     hand_mat_projection: float = 0.5
     mat: MatConfig = field(default_factory=MatConfig)
@@ -123,7 +123,8 @@ def average_frames(video_path: str | Path, start: int, end: int) -> np.ndarray:
     return (total / count).astype(np.float32)
 
 
-def hand_radius_mm(image_bgr: np.ndarray, config: StillsConfig | None = None) -> float:
+def hand_radius_mm(image_bgr: np.ndarray, config: StillsConfig | None = None,
+                   px_per_mm: float = DEFAULT_ASSUMED_PX_PER_MM) -> float:
     """Radius in mm of the widest disc that fits into a foreign (non-mat, non-mat-like)
     region of the picture.
 
@@ -131,12 +132,12 @@ def hand_radius_mm(image_bgr: np.ndarray, config: StillsConfig | None = None) ->
     white (projection on the mat colour below ``hand_mat_projection``): the mat
     model sometimes rejects very dark or very saturated mat near the picture
     border, which must not look like a hand. Sticks and skin pass the test; the
-    radius then separates thin sticks from a hand. The scale is the assumed
-    camera scale; the test needs only its order of magnitude.
+    radius then separates thin sticks from a hand. ``px_per_mm`` is the camera scale
+    of ``mikado.scale.capture_scale`` (the same source as every other component).
     """
     cfg = config or StillsConfig()
     small = _resize_to_width(_to_uint8(image_bgr), cfg.hand_width)
-    scale = cfg.assumed_px_per_mm * small.shape[1] / image_bgr.shape[1]
+    scale = px_per_mm * small.shape[1] / image_bgr.shape[1]
     model = estimate_mat(small, cfg.mat)
     x0, y0, x1, y1 = model.content_box
     nonmat = mat_distance(small, model) > _MAT_LIMIT
@@ -150,10 +151,11 @@ def hand_radius_mm(image_bgr: np.ndarray, config: StillsConfig | None = None) ->
     return radius_px / scale
 
 
-def hand_present(image_bgr: np.ndarray, config: StillsConfig | None = None) -> bool:
+def hand_present(image_bgr: np.ndarray, config: StillsConfig | None = None,
+                 px_per_mm: float = DEFAULT_ASSUMED_PX_PER_MM) -> bool:
     """True when a hand (a foreign region wider than ``2 * hand_min_radius_mm``) is in view."""
     cfg = config or StillsConfig()
-    return hand_radius_mm(image_bgr, cfg) >= cfg.hand_min_radius_mm
+    return hand_radius_mm(image_bgr, cfg, px_per_mm) >= cfg.hand_min_radius_mm
 
 
 def frame_activity(previous: np.ndarray, current: np.ndarray, percentile: float) -> float:
@@ -172,11 +174,14 @@ def extract_stills(video_path: str | Path, config: dict[str, Any] | StillsConfig
     hand: list[bool] = []
     previous: np.ndarray | None = None
     fps = _fps(video_path)
+    px_per_mm: float | None = None
     for frame in iter_frames(video_path):
+        if px_per_mm is None:           # one camera scale for the clip (mikado.scale), from its first frame
+            px_per_mm = capture_scale(config if isinstance(config, dict) else {}, frame)[0]
         grey = cv2.cvtColor(_resize_to_width(frame, cfg.analysis_width), cv2.COLOR_BGR2GRAY).astype(np.float32)
         activity.append(0.0 if previous is None else frame_activity(previous, grey, cfg.quiet_percentile))
         previous = grey
-        hand.append(hand_present(frame, cfg))
+        hand.append(hand_present(frame, cfg, px_per_mm))
     n = len(activity)
     if n == 0:
         raise ValueError(f"no frames in {video_path}")
@@ -188,6 +193,15 @@ def extract_stills(video_path: str | Path, config: dict[str, Any] | StillsConfig
 
     before_seg, before_rng, before_reason = _choose_before(runs, hand_idx, cfg)
     after_seg, after_rng, after_reason = _choose_after(runs, hand_idx, n, cfg)
+    if before_rng and after_rng and before_rng[1] > after_rng[0]:
+        # no hand and one quiet run: the two stills must not share frames
+        lo, hi = before_rng[0], after_rng[1]
+        mid = (lo + hi) // 2
+        if mid - lo >= cfg.min_frames and hi - mid >= cfg.min_frames:
+            before_rng = (max(lo, mid - cfg.max_frames), mid)
+            after_rng = (mid, min(hi, mid + cfg.max_frames))
+        else:
+            after_rng, after_reason = None, "no event (one quiet run, too short for two separate stills)"
     before = average_frames(video_path, *before_rng) if before_rng else None
     after = average_frames(video_path, *after_rng) if after_rng else None
     if before_reason:
@@ -245,8 +259,11 @@ def _choose_before(
     guard = cfg.guard_frames if limit is not None else 0
     long_enough = [r for r in candidates if r[1] - r[0] - guard >= cfg.min_frames]
     segment = (long_enough or candidates)[-1]
-    end = segment[1] - guard
-    start = max(segment[0], end - cfg.max_frames)
+    if limit is None:                       # no hand at all: the start of the first quiet run
+        start, end = segment[0], min(segment[1], segment[0] + cfg.max_frames)
+    else:
+        end = segment[1] - guard
+        start = max(segment[0], end - cfg.max_frames)
     if end - start < cfg.min_frames:
         return segment, None, f"quiet segment before the hand too short ({segment[1] - segment[0]} frames)"
     return segment, (start, end), ""

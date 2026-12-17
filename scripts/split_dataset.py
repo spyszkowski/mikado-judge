@@ -1,9 +1,14 @@
-"""Re-split an existing YOLO dataset by game session without data leakage.
+"""Re-split an existing YOLO dataset by game session into a NEW folder.
 
-Useful when you need to redistribute an already-built dataset.
+The source dataset is only read, never changed: the new split is written into
+``--output``, which must not exist or be empty. After copying, the number of
+images and labels in the output is checked against the source.
+
+Note: the session key is the file name before the last ``_f`` (the source video),
+which is not necessarily a game or an independent pile.
 
 Usage:
-    python scripts/split_dataset.py --dataset datasets/mikado/ --val-ratio 0.2
+    python scripts/split_dataset.py --dataset datasets/mikado/ --output datasets/mikado_resplit/ --val-ratio 0.2
 """
 
 from __future__ import annotations
@@ -26,22 +31,8 @@ def _session_key(stem: str) -> str:
     return stem
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Re-split a YOLO dataset by game session")
-    parser.add_argument("--dataset", required=True, help="Root dataset directory (with images/ and labels/)")
-    parser.add_argument("--val-ratio", type=float, default=0.2)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--verbose", action="store_true")
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
-
-    dataset_dir = Path(args.dataset)
-
-    # Collect all image/label pairs across all existing splits
+def collect_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
+    """Image/label pairs of every existing split (``images/<split>``, ``labels/<split>``)."""
     pairs: list[tuple[Path, Path]] = []
     for split in ("train", "val"):
         img_dir = dataset_dir / "images" / split
@@ -54,38 +45,75 @@ def main() -> None:
             lbl = lbl_dir / (img.stem + ".txt")
             if lbl.exists():
                 pairs.append((img, lbl))
+    return pairs
 
-    logger.info("Collected %d pairs from existing dataset", len(pairs))
+
+def split_dataset(dataset_dir: Path, output_dir: Path, val_ratio: float = 0.2, seed: int = 42) -> dict[str, int]:
+    """Copy the pairs of ``dataset_dir`` into ``output_dir`` with a new split by session.
+
+    Raises ``FileExistsError`` when ``output_dir`` exists and is not empty, ``ValueError``
+    when the output is inside the source (or the same folder) or no pairs are found, and
+    ``RuntimeError`` when the copied counts do not match. Returns the counts per split.
+    """
+    dataset_dir = Path(dataset_dir).resolve()
+    output_dir = Path(output_dir).resolve()
+    if output_dir == dataset_dir or dataset_dir in output_dir.parents or output_dir in dataset_dir.parents:
+        raise ValueError(f"output {output_dir} must be separate from the dataset {dataset_dir}")
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"output {output_dir} exists and is not empty; choose a new folder")
+
+    pairs = collect_pairs(dataset_dir)
+    if not pairs:
+        raise ValueError(f"no image/label pairs found in {dataset_dir}")
+    names = [img.name for img, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValueError("the same image name occurs in more than one split; cannot merge them")
+    logger.info("Collected %d pairs from %s", len(pairs), dataset_dir)
 
     sessions: dict[str, list[tuple[Path, Path]]] = defaultdict(list)
     for pair in pairs:
         sessions[_session_key(pair[0].stem)].append(pair)
-
     session_keys = sorted(sessions)
-    rng = random.Random(args.seed)
+    rng = random.Random(seed)
     rng.shuffle(session_keys)
-    n_val = max(1, round(len(session_keys) * args.val_ratio))
+    n_val = max(1, round(len(session_keys) * val_ratio))
     val_keys = set(session_keys[:n_val])
 
-    # Wipe and rebuild
     for split in ("train", "val"):
         for sub in ("images", "labels"):
-            d = dataset_dir / sub / split
-            if d.exists():
-                shutil.rmtree(d)
-            d.mkdir(parents=True)
-
+            (output_dir / sub / split).mkdir(parents=True, exist_ok=True)
+    expected = {"train": 0, "val": 0}
     for key in session_keys:
         split = "val" if key in val_keys else "train"
-        img_dir = dataset_dir / "images" / split
-        lbl_dir = dataset_dir / "labels" / split
         for img, lbl in sessions[key]:
-            shutil.copy2(img, img_dir / img.name)
-            shutil.copy2(lbl, lbl_dir / lbl.name)
+            shutil.copy2(img, output_dir / "images" / split / img.name)
+            shutil.copy2(lbl, output_dir / "labels" / split / lbl.name)
+            expected[split] += 1
 
-    train_count = sum(len(sessions[k]) for k in session_keys if k not in val_keys)
-    val_count = sum(len(sessions[k]) for k in val_keys)
-    print(f"Split: {train_count} train / {val_count} val ({len(val_keys)} val sessions)")
+    for split, n in expected.items():
+        n_img = sum(1 for p in (output_dir / "images" / split).iterdir() if p.suffix.lower() in _IMAGE_EXTENSIONS)
+        n_lbl = sum(1 for p in (output_dir / "labels" / split).iterdir() if p.suffix == ".txt")
+        if n_img != n or n_lbl != n:
+            raise RuntimeError(f"{split}: expected {n} pairs, found {n_img} images and {n_lbl} labels")
+    if sum(expected.values()) != len(pairs):
+        raise RuntimeError(f"copied {sum(expected.values())} pairs of {len(pairs)}")
+    expected["val_sessions"] = len(val_keys)
+    return expected
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Re-split a YOLO dataset by game session into a new folder")
+    parser.add_argument("--dataset", required=True, help="Source dataset (images/ and labels/); only read")
+    parser.add_argument("--output", required=True, help="New folder for the split (must not exist or be empty)")
+    parser.add_argument("--val-ratio", type=float, default=0.2)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s: %(message)s")
+    counts = split_dataset(Path(args.dataset), Path(args.output), args.val_ratio, args.seed)
+    print(f"Split into {args.output}: {counts['train']} train / {counts['val']} val "
+          f"({counts['val_sessions']} val sessions); source unchanged")
 
 
 if __name__ == "__main__":

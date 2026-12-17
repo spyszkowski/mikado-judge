@@ -50,7 +50,7 @@ def test_pushes_are_read_without_saturation(before, nonmat, mm) -> None:
     assert m is not None
     assert abs(m.displacement_mm - mm) <= max(0.15 * mm, 0.05), m.displacement_mm
     if mm >= 0.5:
-        assert m.z >= MOVE.min_significance, m.z
+        assert m.score >= MOVE.min_score, m.score
 
 
 def test_an_untouched_stick_reads_below_the_threshold(before, nonmat) -> None:
@@ -58,7 +58,7 @@ def test_an_untouched_stick_reads_below_the_threshold(before, nonmat) -> None:
     m = measure_stick(before, after, LONE.p1, LONE.p2, P, config=MCFG, nonmat=nonmat)
     assert m is not None and m.stretch_length_mm > 150.0
     assert m.displacement_mm < MOVE.min_displacement_mm / 3
-    assert m.z < MOVE.min_significance
+    assert m.score < MOVE.min_score
 
 
 def test_a_crossed_stretch_uses_only_its_clean_stations(before, nonmat) -> None:
@@ -119,8 +119,9 @@ CAMERA = camera_matrix((2.0, -1.5), 0.1)
 
 
 def test_threshold_allows_a_0_6mm_push_of_a_long_clean_stick() -> None:
-    """Shipped thresholds (null check): 0.30 mm and z 72.3. A 0.6 mm push is twice that."""
-    assert MOVE.min_displacement_mm <= 0.3
+    """Shipped thresholds (null check, mat alignment: 0.44 mm and score 51): a 0.6 mm push of a
+    long clean stick is above them and confirmed."""
+    assert MOVE.min_displacement_mm < 0.6
     before = render_still(PILE + ANCHORS + [CLEAN_STICK, TAKEN], seed=21)
     after = render_still(PILE + ANCHORS + [shifted(CLEAN_STICK, 0.6)], CAMERA, seed=22)
     result = judge_stills(before, after, CONFIG)
@@ -133,7 +134,7 @@ def test_threshold_allows_a_0_6mm_push_of_a_long_clean_stick() -> None:
 
 def test_a_push_on_a_stick_with_only_6mm_clean_is_weak_and_unclear() -> None:
     """Stick A touches a parallel stick B along all but its last 6 mm: only that end is
-    clean. A 0.45 mm push (above the displacement threshold) is measured there, but too
+    clean. A 0.55 mm push (above the displacement threshold) is measured there, but too
     uncertain for a fault.
     (Green tips are as bright as the wood: a darker tip next to the body of a touching stick
     still passes the step test, a known limit.)"""
@@ -142,10 +143,49 @@ def test_a_push_on_a_stick_with_only_6mm_clean_is_weak_and_unclear() -> None:
     n = np.array([-u[1], u[0]])
     b = SceneStick(a.p1 + n * 3.0 * P + u * 6.0 * P, a.p2 + n * 3.0 * P + u * 6.0 * P, "green")
     before = render_still(PILE + [a, b, TAKEN], seed=11)
-    result = judge_stills(before, render_still(PILE + [shifted(a, -0.45), b], seed=12), CONFIG)
+    result = judge_stills(before, render_still(PILE + [shifted(a, -0.55), b], seed=12), CONFIG)
     assert result.status == "unclear", result.reason
     (moved,) = result.moved_sticks
     assert moved.state == "weak"
     assert moved.length_mm <= 8.0 and moved.n_stations <= 8
-    assert moved.displacement_mm == pytest.approx(0.45, abs=0.1)
-    assert moved.z < MOVE.min_significance
+    assert moved.displacement_mm == pytest.approx(0.55, abs=0.1)
+    assert moved.score < MOVE.min_score
+
+
+# ---------------------------------------------------------------------------
+# bounded search, both edges, reverse direction (D3)
+# ---------------------------------------------------------------------------
+
+def test_a_4mm_push_is_found_by_the_bounded_search(before, nonmat) -> None:
+    """Lucas-Kanade from zero reads about half of a 4 mm push; the search first finds it."""
+    after = render_still([shifted(LONE, 4.0), CROSS], seed=2)
+    m = measure_stick(before, after, LONE.p1, LONE.p2, P, config=MCFG, nonmat=nonmat)
+    assert m is not None and m.displacement_mm == pytest.approx(4.0, rel=0.05)
+
+
+def test_an_ambiguous_search_is_not_measured(before, nonmat) -> None:
+    """The stick is gone and two equal sticks lie 2 mm to either side: the correlation has
+    two equal peaks, so there is no measurement (not a guess between them)."""
+    after = render_still([shifted(LONE, -2.0), shifted(LONE, 2.0), CROSS], seed=2)
+    stretch = find_stretch(to_grey(before), LONE.p1, LONE.p2, P, config=MCFG, nonmat=nonmat)
+    assert stretch is not None
+    assert measure_stretch(to_grey(before), to_grey(after), stretch, P, MCFG) is None
+
+
+def test_edges_that_disagree_are_not_measured(before, nonmat) -> None:
+    """One edge moved 1 mm, the other stayed (the stick looks 1 mm wider: a shadow, a
+    neighbour of the same wood): not one rigid stick that moved, so not measured."""
+    after = render_still([LONE, shifted(LONE, 1.0), CROSS], seed=2)
+    stretch = find_stretch(to_grey(before), LONE.p1, LONE.p2, P, config=MCFG, nonmat=nonmat)
+    assert measure_stretch(to_grey(before), to_grey(after), stretch, P, MCFG) is None
+    # the same stick moved rigidly by 1 mm is measured
+    rigid = render_still([shifted(LONE, 1.0), CROSS], seed=2)
+    m = measure_stretch(to_grey(before), to_grey(rigid), stretch, P, MCFG)
+    assert m is not None and m.displacement_mm == pytest.approx(1.0, rel=0.15)
+
+
+def test_the_score_is_displacement_over_standard_error(before, nonmat) -> None:
+    after = render_still([shifted(LONE, 0.5), CROSS], seed=2)
+    m = measure_stick(before, after, LONE.p1, LONE.p2, P, config=MCFG, nonmat=nonmat)
+    assert m.score == pytest.approx(m.displacement_mm / m.standard_error_mm, rel=1e-6)
+    assert not hasattr(m, "z")

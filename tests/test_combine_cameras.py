@@ -13,7 +13,7 @@ def _taken(colour: str = "blue", points: int = 10) -> TakenInfo:
 
 
 def _moved(mm: float, state: str = "confirmed") -> MovedStick:
-    return MovedStick((0.0, 0.0), (100.0, 0.0), 50.0, mm, 0.01, mm / 0.01, 40, (0.0, mm), 0.0, mm, mm / 0.01, state)
+    return MovedStick((0.0, 0.0), (100.0, 0.0), 50.0, mm, 0.01, mm / 0.01, 40, (0.0, mm), 0.0, mm, state)
 
 
 def _r(status: str, taken: list[TakenInfo] | None = None, moved: list[MovedStick] | None = None) -> TurnResult:
@@ -45,7 +45,14 @@ def test_moved_sticks_keep_their_camera() -> None:
 def test_unfinished_only_when_all_cameras_say_so() -> None:
     assert combine_cameras({"top": _r("unfinished"), "side": _r("unfinished")}, "top").status == "unfinished"
     mixed = combine_cameras({"top": _r("unfinished"), "side": _r("ok", [_taken()])}, "top")
-    assert mixed.status == "ok" and mixed.points == 0          # the primary camera saw no taken stick
+    assert mixed.status == "unclear" and mixed.points == 0      # the primary camera saw no taken stick
+
+
+def test_an_ok_of_another_camera_never_makes_an_unidentified_primary_ok() -> None:
+    for primary_status in ("unfinished", "unclear", "not_judged"):
+        out = combine_cameras({"top": _r(primary_status), "side": _r("ok", [_taken()])}, "top")
+        assert out.status == "unclear", primary_status
+        assert primary_status == "unclear" or "did not identify" in out.reason
 
 
 def test_not_judged_cameras_are_ignored_unless_all_are() -> None:

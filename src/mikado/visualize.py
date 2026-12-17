@@ -68,11 +68,19 @@ _STICK_WIDTH_MM = 3.0
 _CARD_MAX_LABELS = 4
 
 
-def banner_text(status: str, points: int, colour_known: bool = True) -> str:
+def banner_text(status: str, points: int | None, colour_known: bool = True) -> str:
     """Large verdict word: "OK +10", "FAULT", "CHECK", "NOT JUDGED", "NOT FINISHED";
-    an OK with an unknown colour is just "OK" (no "+0")."""
+    an OK with an unknown colour says "OK, colour unknown: points pending" (never "+0")."""
     word = _BANNER_WORDS.get(status, status.upper())
-    return f"{word} +{points}" if status == "ok" and colour_known else word
+    if status == "ok":
+        return f"{word} +{points}" if colour_known and points is not None else f"{word}, colour unknown: points pending"
+    return word
+
+
+def short_banner(result: Any) -> str:
+    """Verdict word for tables: like ``result_banner`` but "OK, pending" for an unknown colour."""
+    text = result_banner(result)
+    return "OK, pending" if text.startswith("OK, colour unknown") else text
 
 
 def result_banner(result: Any) -> str:
@@ -98,9 +106,13 @@ def summary_line(result: Any) -> str:
     if len(result.taken) == 1:
         t = result.taken[0]
         if t.colour == "unknown":
-            colour = "colour unknown"
+            colour = "colour unknown: points pending" if result.status == "ok" else "colour unknown"
+        elif result.status == "ok":
+            colour = f"{t.colour} stick, {t.points} points"
+        elif result.status == "unclear" and t.points is not None:
+            colour = f"a {t.colour} stick, worth {t.points}"            # named, not added
         else:
-            colour = f"{t.colour} stick, {t.points} points" if result.status == "ok" else f"{t.colour} stick"
+            colour = f"{t.colour} stick"
         return f"{result.reason} ({colour})"
     return result.reason
 
@@ -172,7 +184,8 @@ def draw_turn_panel(result: Any, title: str) -> np.ndarray:
         _text(panel, "before", (12, 34), 1.0, _WHITE, outline=True)
         _text(panel, "after (aligned)", (panel.shape[1] // 2 + 12, 34), 1.0, _WHITE, outline=True)
     head = np.full((80, panel.shape[1], 3), _DARK, np.uint8)
-    _text(head, result_banner(result), (16, 60), 1.8, banner_colour(result.status), thickness=4)
+    banner = result_banner(result)
+    _text(head, banner, (16, 60), _fit(banner, 1.8, 4, panel.shape[1] // 2), banner_colour(result.status), thickness=4)
     _text(head, title, (head.shape[1] - 16 - _text_width(title, 0.9, 2), 50), 0.9, _WHITE)
     foot = np.full((56, panel.shape[1], 3), _DARK, np.uint8)
     _text(foot, summary_line(result), (16, 38), 0.9, _WHITE)
@@ -248,7 +261,7 @@ def reel_title_card(title: str, subtitle: str, size: tuple[int, int] = (1280, 72
     return card
 
 
-def reel_verdict_card(result: Any, turn_label: str, score: int, size: tuple[int, int] = (1280, 720)) -> np.ndarray:
+def reel_verdict_card(result: Any, turn_label: str, score: int | str, size: tuple[int, int] = (1280, 720)) -> np.ndarray:
     """Still of a judged turn: banner, before/after side by side zoomed onto the action
     (taken stick green, moved sticks red / amber with their size), the reason in plain
     words and the running score."""
@@ -256,7 +269,8 @@ def reel_verdict_card(result: Any, turn_label: str, score: int, size: tuple[int,
     k = h / 720.0
     card = np.full((h, w, 3), _DARK, np.uint8)
     cv2.rectangle(card, (0, 0), (w, int(130 * k)), banner_colour(result.status), -1)
-    _text(card, result_banner(result), (int(40 * k), int(100 * k)), 3.0 * k, _WHITE,
+    banner = result_banner(result)
+    _text(card, banner, (int(40 * k), int(100 * k)), _fit(banner, 3.0 * k, max(1, int(7 * k)), int(w * 0.62)), _WHITE,
           thickness=max(1, int(7 * k)))
     checked = coverage_text(result)
     if checked:
@@ -293,7 +307,7 @@ def reel_verdict_card(result: Any, turn_label: str, score: int, size: tuple[int,
     return card
 
 
-def reel_table_card(rows: list[tuple[str, str, str, str]], total: int, size: tuple[int, int] = (1280, 720),
+def reel_table_card(rows: list[tuple[str, str, str, str]], total: int | str, size: tuple[int, int] = (1280, 720),
                     footnote: str = "") -> np.ndarray:
     """Closing card: one row per turn (turn, status, verdict word, detail), the total
     score and a footnote."""
@@ -380,6 +394,12 @@ def _text(img: np.ndarray, text: str, org: tuple[int, int], scale: float, colour
     if outline:
         cv2.putText(img, text, org, _FONT, scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
     cv2.putText(img, text, org, _FONT, scale, colour, thickness, cv2.LINE_AA)
+
+
+def _fit(text: str, scale: float, thickness: int, width: int) -> float:
+    """``scale``, made smaller so that ``text`` is at most ``width`` pixels wide."""
+    w = _text_width(text, scale, thickness)
+    return scale if w <= width else scale * width / w
 
 
 def _text_width(text: str, scale: float, thickness: int) -> int:

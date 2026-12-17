@@ -21,10 +21,10 @@ evaluate_judge.py, judge_video.py and notebooks/visualize_detections.ipynb use i
 
 ```
 before-still ─┐
-              ├─ align (phase correlation, rigid ECC, robust similarity fit)
+              ├─ align on the mat (texture search + robust fit; sticks only as a check)
 after-still ──┘
   taken stick: "stick before, mat after" (mat masks)              mikado.change
-  movement:    stage 1 normal flow proposes candidate sticks      mikado.change
+  movement:    stage 1 normal-flow change score proposes candidates mikado.change
                stage 2 precise measurement of each candidate      mikado.measure
   verdict:     ok / fault / unclear / unfinished / not_judged     mikado.turn
   score:       game flow                                          mikado.game
@@ -33,49 +33,76 @@ after-still ──┘
 ### Core Pipeline
 
 1. **Stills** (`stills.py`): for recorded clips, the average of the quiet,
-   hand-free frames before and after the hand; a hand in a still: not judged.
+   hand-free frames before and after the hand (never the same frames twice); a hand
+   in a still, invalid stills or a mat without colour (`mat.min_chroma`): not judged.
+   The camera scale before measuring has one source, `scale.py` `capture_scale`
+   (`scale.px_per_mm`, else `scale.assumed_px_per_mm` checked against the stick
+   widths): hand test, alignment, scale bootstrap.
 
-2. **Alignment** (`align.py`, `align_stills`): phase correlation, rigid ECC,
-   robust (Tukey) similarity fit on the sticks, exposure match. ORB + RANSAC
-   (`FrameAligner`) is the fallback start.
+2. **Alignment** (`align.py`, `align_stills`): the reference is the mat
+   (`fine_alignment.reference: mat`), not the sticks: integer search and robust
+   Lucas-Kanade on the mat texture, translation -> rigid -> similarity (least
+   flexible model the data support, no homography); `reference_ok` from textured
+   area, spread and nominal corner precision. Sticks are a check afterwards
+   (common stick shift, per-cell mat residual = registration envelope).
+   `identity` for a fixed camera; `sticks` = legacy, never ok. ORB + RANSAC
+   (`FrameAligner`) is the fallback start when ECC fails.
 
-3. **Taken stick** (`change.py`): the region that is stick before and mat after
-   (pieces on one line joined; net loss when a neighbour slid into its place).
+3. **Taken stick** (`change.py`, `find_changes`): lost support (stick before, mat
+   after) always together with gained support (mat before, stick after): one width
+   lost + gained nearby = a stick that moved (`FarMove`, measured), not taken; two
+   widths = two taken, or one taken (ambiguous) + one moved; ends not both found =
+   `approximate`, the rest of its footprint uncertain.
 
-4. **Movement, stage 1** (`change.py`): normal flow at the stick edges above
-   `change.candidate_displacement_mm` proposes candidate sticks (saturates near
-   2 mm, no error estimate: proposals only).
+4. **Movement, stage 1** (`change.py`): the normal-flow *change score* at the
+   stick edges above `change.candidate_score` proposes candidate sticks. Not a
+   displacement (saturates, not monotonic, no error estimate): never printed in mm.
 
-5. **Movement, stage 2** (`measure.py`): each candidate is extended along its stick
-   (tracked station by station, crossings bridged) to the longest clean stretch;
-   profiles across the stick every 1 mm, gain/offset-normalised 1-D Lucas-Kanade,
-   iterated, robust weighted line fit `shift(s) = a + b*s`. Reported per stick:
-   displacement inside the stretch (never extrapolated), standard error, z,
+5. **Movement, stage 2** (`measure.py`): millimetres come from here only. Each
+   candidate is extended along its stick (tracked station by station, crossings
+   bridged) to the longest clean stretch; profiles across the stick every 1 mm;
+   bounded search (profile correlation over `measure.search_mm`, second-best peak
+   clearly worse, else not measured), then gain/offset-normalised 1-D Lucas-Kanade,
+   iterated, robust weighted line fit `shift(s) = a + b*s`; each edge alone and the
+   reverse direction must agree (else not measured). Reported per stick:
+   displacement inside the stretch (never extrapolated), standard error, *score* =
+   displacement / standard error (a measurement score, not a significance),
    stretch length. Covariance inflated for correlated stations
    (`measure.correlation_length_mm`, from the null check).
 
-6. **Verdict** (`turn.py`): camera-tilt allowance subtracted; confirmed when
-   displacement >= `movement.min_displacement_mm` and z >= `movement.min_significance`
-   (both from the null check), weak when only z fails, tilt when only the allowance
-   makes it fail.
+6. **Verdict** (`turn.py`, `verdict`: the one implementation of the table):
+   confirmed when displacement >= `movement.min_displacement_mm`, score >=
+   `movement.min_score` (both from the null check) and the review hint of the
+   registration (mat residual; tilt allowance for legacy stick-aligned footage) does
+   not explain it; weak when only the score fails; tilt when the hint could explain it.
 
-   | Taken | Moved (confirmed) | Status |
+   | Sticks that left their place | Other sticks with confirmed movement | Status |
    |---|---|---|
-   | exactly one | none | ok (unclear if weak / tilt / a large unmeasurable stage-1 reading) |
-   | exactly one | one or more | fault |
-   | none | none | unfinished |
-   | none | one or more | fault |
-   | two or more | any | fault |
+   | exactly one, identified | none | `ok` |
+   | exactly one | one or more | `fault` |
+   | none | none | `unfinished` |
+   | none | exactly one | `unfinished` (the player may still be working on that stick) |
+   | none | two or more | `fault` |
+   | two or more | any | `fault` |
+
+   `unclear`: possible but not confirmed movement, or no usable reference, or the taken stick
+   is ambiguous. `not_judged`: stills missing, hand in a still, invalid input.
 
    `checked_fraction`: share of the stick edges on measurable stretches.
    `combine_cameras`: several cameras of one turn (primary gives taken stick,
-   colour, points; most severe status of the cameras that judged).
+   colour, points; most severe status of the cameras that judged; an `ok` from
+   another camera never makes an unidentified primary `ok`: `unclear`).
 
-7. **Colour** (`colour.py`): CIELAB of the more colourful tip minus the body,
-   nearest class centre of the fitted references; `unknown` below the confidence
-   floor (scores 0, banner "OK" without points).
+7. **Colour** (`colour.py`): CIELAB of the more colourful tip minus the body
+   (tip windows at physical distances from the ends: `colour.tip_window` x
+   `sticks.tip_length_mm`; sticks still there after are masked), nearest class
+   centre of the fitted references. Read only when the taken stick's full length is
+   known (both ends found); otherwise, or below the confidence floor, `unknown`:
+   points *pending* (`points: null`, card "OK, colour unknown: points pending"),
+   never 0. A CHECK card names the value without adding it ("a blue stick, worth 10").
 
-8. **Scoring** (`game.py`): points on ok; fault ends the player's turn; unclear and
+8. **Scoring** (`game.py`): points on ok (pending when the colour is unknown:
+   `pending_points`, `resolve_points`); fault ends the player's turn; unclear and
    not_judged wait for the players' decision; unfinished keeps the attempt open.
 
 **Photo observation** (not used by the judge): detect (YOLO-OBB proposals) →
@@ -132,17 +159,22 @@ infer on whole frames so that every training box is a whole stick.
 ### Challenge 2: Precise movement detection
 Small movements (1-2 mm) can constitute a fault. Alignment to a fraction of a
 pixel and a measurement per stick stretch with a standard error (`measure.py`);
-thresholds from the null check (0.30 mm on the 720p hand-held clips).
+thresholds from the null check (0.44 mm and score 51 on the 720p hand-held clips,
+aligned on the mat; registration residuals of the hand-held camera dominate).
 
 ### Challenge 3: Hand occlusion
 - Phase 1: before/after frames (hand not in frame)
 - Phase 2: MediaPipe hand segmentation to mask the hand region
 
 ### Challenge 4: Camera instability
-- Sub-pixel alignment of the stills (`align_stills`); a correlation below
-  `fine_alignment.min_correlation` is not judged
-- A tilt of a hand-held camera is allowed for (`turn.fov_deg`): such turns can
-  come out "unclear"
+- Sub-pixel alignment of the stills on the mat, not on the sticks (`align_stills`,
+  `fine_alignment.reference`); a correlation below `fine_alignment.min_correlation`
+  is not judged; no usable mat texture: no `ok` ("no independent reference")
+- A tilt of a hand-held camera leaves a residual a similarity cannot remove (no
+  homography without a planar reference of known geometry): the local residual of
+  the mat is measured and used as a review hint, so such turns can come out
+  "unclear". `turn.fov_deg` (tilt allowance) only for legacy stick-aligned footage.
+- A fixed camera with markers (milestone 4) is the real fix.
 
 ### Challenge 5: Stick identity across frames
 - Not needed: each stick stretch is compared with itself in the aligned stills;
@@ -267,7 +299,7 @@ once per turn); `verdict`; `combine_cameras(results, primary)`.
 ### src/mikado/measure.py
 `find_stretch` (snap a rough line onto its stick, track it), `measure_stretch`
 (LK per station, robust line fit) → `StretchMeasurement(displacement_mm,
-standard_error_mm, z, n_stations, stretch_length_mm, ...)`; `survey_coverage`.
+standard_error_mm, score, n_stations, stretch_length_mm, ...)`; `survey_coverage`.
 
 ### src/mikado/game.py
 `GameManager.record_result(TurnResult)` (see step 8), `decide`, `pending_decisions`.

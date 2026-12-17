@@ -69,7 +69,8 @@ def convert_xml(
         xml_path: Path to CVAT XML export file.
         class_map: Mapping from class name to class id.
         thickness_cfg: Per-class thickness overrides loaded from classes.yaml.
-        default_thickness: Fallback thickness when class has no entry in thickness_cfg.
+        default_thickness: Thickness of a class without its own entry in thickness_cfg
+            (``main`` passes ``--default-thickness`` when given, else the YAML ``default``).
 
     Returns:
         Tuple of (label_data, n_skipped) where label_data maps image filename
@@ -108,7 +109,7 @@ def convert_xml(
 
             (x1, y1), (x2, y2) = pts
             class_id = class_map[label]
-            thickness = int(thickness_cfg.get(label, thickness_cfg.get("default", default_thickness)))
+            thickness = int(thickness_cfg.get(label, default_thickness))
 
             try:
                 corners = line_to_obb_corners(x1, y1, x2, y2, thickness)
@@ -175,8 +176,9 @@ def main() -> None:
     parser.add_argument(
         "--default-thickness",
         type=int,
-        default=7,
-        help="Default stick thickness in pixels (overrides classes.yaml default, default: 7)",
+        default=None,
+        help="Thickness in pixels of classes without their own entry; overrides the classes.yaml "
+             "default (without it: the classes.yaml default, else 7)",
     )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -199,7 +201,8 @@ def main() -> None:
     class_map, thickness_cfg = _load_classes(classes_yaml)
     logger.info("Loaded %d classes, thickness config: %s", len(class_map), thickness_cfg)
 
-    label_data, n_skipped = convert_xml(xml_path, class_map, thickness_cfg, args.default_thickness)
+    default = args.default_thickness if args.default_thickness is not None else int(thickness_cfg.get("default", 7))
+    label_data, n_skipped = convert_xml(xml_path, class_map, thickness_cfg, default)
     write_labels(label_data, Path(args.output))
     print_statistics(label_data, class_map, n_skipped)
     print(f"\nLabels written → {args.output}")

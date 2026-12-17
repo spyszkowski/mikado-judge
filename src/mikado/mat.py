@@ -45,6 +45,7 @@ class MatConfig:
     iterations: int = 4
     min_cell_fraction: float = 0.25
     letterbox_level: int = 16
+    min_chroma: float = 0.3
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "MatConfig":
@@ -69,6 +70,9 @@ class MatModel:
             (the chromaticity of dark pixels, e.g. shadows, is noisy and quantised).
         content_box: ``(x0, y0, x1, y1)`` (end exclusive) of the picture area;
             black letterbox bars of video frames lie outside it.
+        suitable: False when the mat has too little colour (chroma below
+            ``min_chroma``: grey, beige): the sticks cannot be told from it, and no
+            pixel is classified as mat; ``reason`` says why.
     """
 
     centre: np.ndarray
@@ -78,6 +82,8 @@ class MatModel:
     lightness_floor: float
     dark_lightness: float
     content_box: tuple[int, int, int, int]
+    suitable: bool = True
+    reason: str = ""
 
 
 def chromaticity(
@@ -120,7 +126,15 @@ def estimate_mat(image_bgr: np.ndarray, config: MatConfig | None = None) -> MatM
         local = _cell_medians(feat, dist <= 1.0, local, centre, cfg.min_cell_fraction)
 
     logger.debug("Mat centre %s, grid %dx%d, content box %s", centre, rows, cols, box)
+    chroma = float(np.hypot(centre[0], centre[1]))
+    suitable = chroma >= cfg.min_chroma
+    reason = "" if suitable else (f"the mat has too little colour (chroma {chroma:.2f} < {cfg.min_chroma}): "
+                                  f"the sticks cannot be told from it")
+    if not suitable:
+        logger.warning("Unsuitable mat: %s", reason)
     return MatModel(
+        suitable=suitable,
+        reason=reason,
         centre=centre,
         local_centres=local,
         max_distance=cfg.max_distance,
@@ -136,6 +150,8 @@ def mat_distance(image_bgr: np.ndarray, model: MatModel) -> np.ndarray:
     (<= 1 means mat). Pixels outside the content box get a large value."""
     h, w = image_bgr.shape[:2]
     out = np.full((h, w), np.float32(1e3), dtype=np.float32)
+    if not model.suitable:
+        return out                      # nothing is classified as mat (see MatModel.suitable)
     x0, y0, x1, y1 = model.content_box
     feat, tolerance = chromaticity(image_bgr[y0:y1, x0:x1], model.lightness_floor, model.dark_lightness)
     local = _upsample_grid(model.local_centres, feat.shape[:2])
@@ -144,7 +160,7 @@ def mat_distance(image_bgr: np.ndarray, model: MatModel) -> np.ndarray:
 
 
 def mat_mask(image_bgr: np.ndarray, model: MatModel) -> np.ndarray:
-    """Boolean (H, W) mask, True where the pixel is mat."""
+    """Boolean (H, W) mask, True where the pixel is mat (nowhere on an unsuitable mat)."""
     return mat_distance(image_bgr, model) <= 1.0
 
 

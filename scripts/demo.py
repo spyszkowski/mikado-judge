@@ -74,7 +74,7 @@ def print_result(result: TurnResult) -> None:
     for t in result.taken:
         print(f"  taken: {t.length_mm:.0f} mm, colour {t.colour}")
     for m in result.moved_sticks:
-        print(f"  moved: {m.displacement_mm:.2f} +- {m.standard_error_mm:.3f} mm, z {m.z:.0f}, "
+        print(f"  moved: {m.displacement_mm:.2f} +- {m.standard_error_mm:.3f} mm, score {m.score:.0f}, "
               f"stretch {m.length_mm:.0f} mm, {m.state}")
     if result.checked_fraction is not None:
         print(f"  checked {100 * result.checked_fraction:.0f}% of the stick edges")

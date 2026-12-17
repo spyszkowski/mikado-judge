@@ -253,20 +253,26 @@ class TestConvertXml:
         assert y_spread(mikado_line) > y_spread(blue_line)
 
     def test_default_thickness_override(self, tmp_path):
-        """--default-thickness should be used when a class has no entry."""
-        thin_cfg = {"default": 4}  # no per-class entries
+        """The default thickness given (--default-thickness) wins over the YAML default for a
+        class without its own entry; a class with its own entry keeps it. The two values
+        differ, so the test can tell which one was used."""
+        cfg = {"default": 4, "mikado": 10}
         xml = _make_xml([{
             "image_name": "img.png", "width": 1000, "height": 1000,
-            "polylines": [{"label": "blue", "points": "100,500;900,500"}],
+            "polylines": [{"label": "blue", "points": "100,500;900,500"},
+                          {"label": "mikado", "points": "100,300;900,300"}],
         }])
-        label_data, _ = convert_xml(
-            _xml_to_path(xml, tmp_path), _CLASS_MAP, thin_cfg, default_thickness=4
-        )
-        parts = label_data["img"][0].split()
-        ys = [float(parts[i]) for i in range(2, 9, 2)]
-        y_spread = max(ys) - min(ys)
-        # 4px / 1000px height = 0.004
-        assert pytest.approx(y_spread, abs=1e-4) == 0.004
+        label_data, _ = convert_xml(_xml_to_path(xml, tmp_path), _CLASS_MAP, cfg, default_thickness=9)
+
+        def spread(line: str) -> float:
+            parts = line.split()
+            ys = [float(parts[i]) for i in range(2, 9, 2)]
+            return max(ys) - min(ys)
+
+        blue = next(l for l in label_data["img"] if l.startswith("1 "))
+        mikado = next(l for l in label_data["img"] if l.startswith("0 "))
+        assert pytest.approx(spread(blue), abs=1e-4) == 0.009       # 9 px, not the YAML default 4
+        assert pytest.approx(spread(mikado), abs=1e-4) == 0.010     # its own entry
 
 
 # ---------------------------------------------------------------------------

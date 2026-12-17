@@ -4,7 +4,8 @@ turn judge) and ORB features + homography (``FrameAligner``, its fallback start)
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
@@ -180,6 +181,17 @@ class FineAlignConfig:
     exposure_iterations: int = 3
     exposure_outlier_sigma: float = 3.0
     letterbox_level: int = 16
+    # reference of the coordinate system (see align_stills)
+    reference: str = "mat"
+    mat_guard_mm: float = 3.0
+    mat_highpass_mm: float = 3.0
+    mat_search_mm: float = 8.0
+    texture_min_gradient: float = 0.3
+    min_texture_fraction: float = 0.02
+    min_texture_cells: int = 5
+    reference_max_error_mm: float = 0.03
+    model_min_change_mm: float = 0.02
+    cell_min_pixels: int = 2000
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "FineAlignConfig":
@@ -197,13 +209,25 @@ class StillAlignment:
         aligned_after: After-still in before-still coordinates, exposure matched
             to the before-still (float32 BGR).
         homography: 3x3 map from after-still to before-still coordinates.
-        correlation: ECC correlation coefficient of the final pass (1 = identical).
+        correlation: Correlation coefficient of the two grey stills over the valid
+            pixels that did not change (1 = identical; not an independent check of
+            the alignment: changed pixels are left out).
         valid_mask: True where both stills have picture data (not letterbox, not
             the empty border left by the warp).
         ok: False when the correlation is below ``min_correlation``: the turn is
             not judged.
-        method: How the start of the ECC was found ("phase", "orb") or "orb only".
+        method: How the warp was found (e.g. "phase+ecc rigid+mat similarity").
         exposure: Per-channel (gain, offset) applied to the after-still.
+        reference: What defines the coordinate system: "mat", "identity" or "sticks".
+        reference_ok: The reference is independent of the sticks and strong enough
+            to fix the transform (always True for "identity", always False for
+            "sticks"; for "mat" see ``quality``).
+        model: The transform model used ("translation", "rigid", "similarity", ...).
+        quality: Numbers behind ``reference_ok`` (textured mat share, grid cells
+            with texture, nominal corner precision in px, search peak), the
+            common residual of the stick pixels after the mat alignment
+            (``stick_shift_px``) and the largest local residual of the mat in a
+            3x3 grid (``mat_residual_px``, the registration-error envelope).
     """
 
     aligned_after: np.ndarray
@@ -213,32 +237,58 @@ class StillAlignment:
     ok: bool
     method: str = "phase"
     exposure: list[tuple[float, float]] | None = None
+    reference: str = "sticks"
+    reference_ok: bool = False
+    model: str = ""
+    quality: dict[str, Any] = field(default_factory=dict)
+
+
+REFERENCES = ("mat", "identity", "sticks")
 
 
 def align_stills(
-    before_bgr: np.ndarray, after_bgr: np.ndarray, config: dict[str, Any] | FineAlignConfig | None = None
+    before_bgr: np.ndarray, after_bgr: np.ndarray, config: dict[str, Any] | FineAlignConfig | None = None,
+    px_per_mm: float = 2.0,
 ) -> StillAlignment:
     """Sub-pixel warp of the after-still onto the before-still.
 
-    1. Start: phase correlation of the gradient images (the camera mostly shifts).
-    2. ECC with a rigid model (rotation + shift), coarse to fine, on the whole
-       picture (a homography straight away can run off on a nearly empty mat).
-    3. Robust refinement (``robust_homography``): affine Lucas-Kanade with Tukey
-       weights on the neighbourhood of the sticks of the before-still. It adds
-       the zoom of a hand-held phone and follows the majority of the sticks: a
-       stick that moved, the taken stick and cloth the hand touched get weight
-       zero instead of pulling the warp (least squares would hide a moved stick).
-       The refinement is rejected when it moves a picture corner more than
-       ``max_homography_px`` from the rigid fit (too few sticks to constrain it).
-    4. When ECC does not converge, the ORB + RANSAC homography of ``FrameAligner``
-       is used as the start instead (and alone if everything else fails).
-    5. Exposure: per-channel gain and offset that map the aligned after-still to
-       the before-still, fitted robustly on the valid pixels.
+    The sticks are what may have moved: they must not define the coordinate system.
+    ``reference`` (``fine_alignment.reference``) chooses what does:
 
-    ``correlation`` is the correlation coefficient of the two grey stills over
-    the valid pixels that did not change by more than ``change_level``.
+    - ``mat`` (default): the camera motion is estimated from mat pixels only.
+      Everything that is not mat in either still is masked out, grown by
+      ``mat_guard_mm`` (a stick width: edges, shadows). On the texture of the cloth
+      (grey minus a Gaussian of ``mat_highpass_mm``) an integer search over
+      ``mat_search_mm`` around the whole-picture start (phase correlation + rigid
+      ECC, which a moved stick can pull) finds the shift, then a robust (Tukey)
+      Lucas-Kanade fit refines it, so that cloth the hand disturbed gets weight zero.
+      The least flexible model the data support is used: translation, then rigid,
+      then similarity, each only when it moves a picture corner by more than
+      ``model_min_change_mm`` and three times its uncertainty. No homography: there
+      is no planar reference of known geometry.
+      The reference is usable (``reference_ok``) when textured mat pixels cover at
+      least ``min_texture_fraction`` of the picture, lie in at least
+      ``min_texture_cells`` cells of a 3x3 grid, and the nominal precision of the
+      picture corners (white-noise model, optimistic) is within
+      ``reference_max_error_mm``; otherwise ``reference_ok`` is False and the judge cannot
+      call the turn ok. With enough texture but too little precision (e.g. a camera tilt
+      the similarity cannot follow) the mat warp is still used (its local residuals are
+      the review hint); without enough texture the legacy stick fit is used for the pixels.
+      After aligning on the mat the sticks are a check: the common shift of all
+      stick pixels (``quality.stick_shift_px``) and the local residuals of the mat
+      (``quality.mat_residual_px``) are reported.
+    - ``identity``: the camera is known to be fixed; only the exposure is matched.
+    - ``sticks`` (legacy, for comparison only): rigid ECC on the whole picture, then
+      a robust similarity fit on the neighbourhood of the sticks (follows the
+      majority of the sticks; a lone stick that moved can be absorbed).
+
+    When ECC does not converge, the ORB + RANSAC homography of ``FrameAligner`` is
+    the start (its warp is reported as "orb homography", not as rigid).
+    ``px_per_mm`` is the camera scale (order of magnitude) for the mm settings.
     """
     cfg = config if isinstance(config, FineAlignConfig) else FineAlignConfig.from_config(config or {})
+    if cfg.reference not in REFERENCES:
+        raise ValueError(f"fine_alignment.reference must be one of {REFERENCES}, not {cfg.reference!r}")
     before = np.asarray(before_bgr, np.float32)
     after = np.asarray(after_bgr, np.float32)
     h, w = before.shape[:2]
@@ -247,34 +297,36 @@ def align_stills(
     grey_a = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
     box_b = _picture_box(before, cfg.letterbox_level)
     box_a = _picture_box(after, cfg.letterbox_level)
-    x0, y0, x1, y1 = box_b
+    quality: dict[str, Any] = {}
+    model = ""
+    reference_ok = False
 
-    dx, dy = _phase_shift(grey_b[y0:y1, x0:x1], grey_a[y0:y1, x0:x1], cfg.phase_blur_px)
-    warp = np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1]], np.float32)
-    method = "phase"
-    rigid = _ecc_pyramid(grey_b, grey_a, warp, _valid(box_b, box_a, warp, shape, cfg.border_margin_px),
-                         cfg, cv2.MOTION_EUCLIDEAN)
-    if rigid is None:
-        orb = FrameAligner(min_features=4).align(_u8(before), _u8(after))
-        warp = np.linalg.inv(orb.homography).astype(np.float32)
-        method = "orb"
-        rigid = _ecc_pyramid(grey_b, grey_a, warp, _valid(box_b, box_a, warp, shape, cfg.border_margin_px),
-                             cfg, cv2.MOTION_HOMOGRAPHY)
-    if rigid is not None:
-        warp = rigid[0]
-        method += "+ecc rigid"
-        region = _valid(box_b, box_a, warp, shape, cfg.border_margin_px)
-        region[~_stick_region(before, cfg)] = 0
-        if region.sum() >= cfg.min_stick_fraction * region.size * 255:
-            robust = robust_homography(grey_b, grey_a, warp, region, cfg)
-            if robust is not None and _corner_disagreement(warp, robust[0], box_b) <= cfg.max_homography_px:
-                warp = robust[0]
-                method += f"+robust {cfg.robust_model}"
-                logger.debug("robust refinement kept %.1f%% of the stick pixels", 100 * robust[1])
-            else:
-                logger.info("robust refinement rejected; keeping the rigid fit")
+    if cfg.reference == "identity":
+        warp = np.eye(3, dtype=np.float32)
+        method, model, reference_ok = "identity (fixed camera)", "identity", True
     else:
-        method += " only"
+        warp, method, model = _whole_picture_start(before, after, grey_b, grey_a, box_b, box_a, cfg)
+        if cfg.reference == "sticks":
+            legacy, legacy_method, legacy_model = _stick_refinement(before, grey_b, grey_a, warp, box_b, box_a, cfg)
+            warp, method, model = legacy, method + legacy_method, legacy_model or model
+        else:
+            masks = _mat_masks(before, after)
+            mat = _mat_alignment(before, after, grey_b, grey_a, warp, box_b, box_a, cfg, px_per_mm, masks)
+            quality = mat.quality
+            reference_ok = mat.ok
+            if mat.ok:
+                warp, method, model = mat.warp, method + f"+mat {mat.model}", mat.model
+            elif quality.get("usable_texture"):
+                warp, method, model = mat.warp, method + f"+mat {mat.model} (imprecise)", mat.model
+            else:
+                legacy, legacy_method, legacy_model = _stick_refinement(before, grey_b, grey_a, warp, box_b, box_a,
+                                                                        cfg, ~masks[0])
+                warp, method, model = legacy, method + legacy_method + " (mat reference too weak)", \
+                    legacy_model or model
+            quality["warp_from"] = "mat" if mat.ok or quality.get("usable_texture") else "sticks"
+            quality.update(_stick_check(before, after, grey_b, grey_a, warp, box_b, box_a, cfg, px_per_mm, masks))
+    if cfg.reference == "identity":
+        quality.update(_stick_check(before, after, grey_b, grey_a, warp, box_b, box_a, cfg, px_per_mm))
 
     aligned = cv2.warpPerspective(
         after, warp, (w, h), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE
@@ -288,7 +340,477 @@ def align_stills(
     ok = bool(np.isfinite(corr) and corr >= cfg.min_correlation)
     if not ok:
         logger.warning("Still alignment not reliable: correlation %.4f < %.3f", corr, cfg.min_correlation)
-    return StillAlignment(aligned, homography, float(corr), valid, ok, method, exposure)
+    return StillAlignment(aligned, homography, float(corr), valid, ok, method, exposure, cfg.reference,
+                          reference_ok, model, quality)
+
+
+def _whole_picture_start(
+    before: np.ndarray, after: np.ndarray, grey_b: np.ndarray, grey_a: np.ndarray,
+    box_b: tuple[int, int, int, int], box_a: tuple[int, int, int, int], cfg: FineAlignConfig,
+) -> tuple[np.ndarray, str, str]:
+    """Phase correlation of the gradients, then rigid ECC on the whole picture (the
+    ORB homography when ECC does not converge). Returns ``(warp, method, model)``."""
+    shape = grey_b.shape
+    x0, y0, x1, y1 = box_b
+    dx, dy = _phase_shift(grey_b[y0:y1, x0:x1], grey_a[y0:y1, x0:x1], cfg.phase_blur_px)
+    warp = np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1]], np.float32)
+    rigid = _ecc_pyramid(grey_b, grey_a, warp, _valid(box_b, box_a, warp, shape, cfg.border_margin_px),
+                         cfg, cv2.MOTION_EUCLIDEAN)
+    if rigid is not None:
+        return rigid[0], "phase+ecc rigid", "rigid"
+    orb = FrameAligner(min_features=4).align(_u8(before), _u8(after))
+    warp = np.linalg.inv(orb.homography).astype(np.float32)
+    homog = _ecc_pyramid(grey_b, grey_a, warp, _valid(box_b, box_a, warp, shape, cfg.border_margin_px),
+                         cfg, cv2.MOTION_HOMOGRAPHY)
+    if homog is not None:
+        return homog[0], "orb+ecc homography", "homography"
+    return warp, "orb homography only", "homography"
+
+
+def _stick_refinement(
+    before: np.ndarray, grey_b: np.ndarray, grey_a: np.ndarray, warp: np.ndarray,
+    box_b: tuple[int, int, int, int], box_a: tuple[int, int, int, int], cfg: FineAlignConfig,
+    nonmat: np.ndarray | None = None,
+) -> tuple[np.ndarray, str, str]:
+    """Legacy: robust fit on the neighbourhood of the sticks (follows their majority)."""
+    region = _valid(box_b, box_a, warp, grey_b.shape, cfg.border_margin_px)
+    region[~_stick_region(before, cfg, nonmat)] = 0
+    if region.sum() < cfg.min_stick_fraction * region.size * 255:
+        return warp, "", ""
+    robust = robust_homography(grey_b, grey_a, warp, region, cfg)
+    if robust is not None and _corner_disagreement(warp, robust[0], box_b) <= cfg.max_homography_px:
+        logger.debug("robust refinement kept %.1f%% of the stick pixels", 100 * robust[1])
+        return robust[0], f"+sticks {cfg.robust_model}", cfg.robust_model
+    logger.info("robust refinement rejected; keeping the start")
+    return warp, "", ""
+
+
+# ---------------------------------------------------------------------------
+# the mat as the reference
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _MatFit:
+    warp: np.ndarray
+    model: str
+    ok: bool
+    quality: dict[str, Any]
+
+
+@dataclass
+class _LKFit:
+    warp: np.ndarray
+    kept: float
+    corner_std_px: float
+    sigma: float
+
+
+_MAT_MODELS = ("translation", "rigid", "similarity")
+
+
+def _highpass(grey: np.ndarray, blur_px: float, sigma_px: float, mask: np.ndarray | None = None) -> np.ndarray:
+    """Texture: lightly smoothed grey minus a wide Gaussian of the ``mask`` pixels only
+    (normalised convolution: the bright sticks do not leave halos in the mat texture)."""
+    g = cv2.GaussianBlur(grey, (0, 0), blur_px) if blur_px > 0 else grey
+    if mask is None:
+        low = cv2.GaussianBlur(grey, (0, 0), sigma_px)
+    else:
+        m = mask.astype(np.float32)
+        low = cv2.GaussianBlur(grey * m, (0, 0), sigma_px) / np.maximum(cv2.GaussianBlur(m, (0, 0), sigma_px), 1e-3)
+    return (g - low).astype(np.float32)
+
+
+def _mat_masks(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    from mikado.mat import estimate_mat, mat_mask  # local import: mat does not depend on align
+    b, a = _u8(before), _u8(after)
+    return mat_mask(b, estimate_mat(b)), mat_mask(a, estimate_mat(a))
+
+
+def _reference_mask(
+    mat_b: np.ndarray, mat_a: np.ndarray, warp: np.ndarray, valid: np.ndarray, guard_b: int, guard_a: int,
+) -> np.ndarray:
+    """Mat in both stills (after-mask brought to before coordinates with ``warp``),
+    with the not-mat of each grown by its guard (px)."""
+    h, w = mat_b.shape
+    a_in_b = cv2.warpPerspective(mat_a.astype(np.uint8), warp.astype(np.float32), (w, h),
+                                 flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderValue=0) > 0
+
+    def grow(nonmat: np.ndarray, r: int) -> np.ndarray:
+        if r <= 0:
+            return nonmat
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.dilate(nonmat.astype(np.uint8), k) > 0
+
+    return valid & ~grow(~mat_b, guard_b) & ~grow(~a_in_b, guard_a)
+
+
+def _search_shift(
+    tmpl: np.ndarray, image: np.ndarray, mask: np.ndarray, max_shift_px: float, max_points: int = 40000,
+) -> tuple[np.ndarray, float, float]:
+    """Integer shift ``t`` (px) maximising the normalised correlation of ``image(x + t)``
+    with ``tmpl(x)`` over the mask pixels, coarse to fine (search radius at most 6 per
+    level). Returns ``(t, best correlation, best correlation more than 2 px away)``."""
+    levels = 0
+    while max_shift_px / 2 ** levels > 6:
+        levels += 1
+    t = np.zeros(2)
+    best = second = float("nan")
+    for level in reversed(range(levels + 1)):
+        f = 2 ** level
+        if level > 0:
+            size = (max(1, tmpl.shape[1] // f), max(1, tmpl.shape[0] // f))
+            tm = cv2.resize(tmpl, size, interpolation=cv2.INTER_AREA)
+            im = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+            mk = cv2.erode(mask.astype(np.uint8), np.ones((f + 1, f + 1), np.uint8))
+            mk = cv2.resize(mk, size, interpolation=cv2.INTER_NEAREST) > 0
+        else:
+            tm, im, mk = tmpl, image, mask
+        radius = int(math.ceil(max_shift_px / f)) + 1 if level == levels else 2
+        centre = np.round(t / f).astype(int)
+        ys, xs = np.nonzero(mk)
+        hh, ww = tm.shape
+        inside = (xs >= radius + abs(centre[0])) & (xs < ww - radius - abs(centre[0])) & \
+            (ys >= radius + abs(centre[1])) & (ys < hh - radius - abs(centre[1]))
+        xs, ys = xs[inside], ys[inside]
+        if len(xs) < 50:
+            return t, float("nan"), float("nan")
+        step = max(1, len(xs) // max_points)
+        xs, ys = xs[::step], ys[::step]
+        tv = tm[ys, xs].astype(np.float64)
+        tv = (tv - tv.mean()) / (np.linalg.norm(tv - tv.mean()) + 1e-9)
+        scores = {}
+        for dy in range(centre[1] - radius, centre[1] + radius + 1):
+            for dx in range(centre[0] - radius, centre[0] + radius + 1):
+                iv = im[ys + dy, xs + dx].astype(np.float64)
+                iv = iv - iv.mean()
+                scores[(dx, dy)] = float(tv @ iv / (np.linalg.norm(iv) + 1e-9))
+        (bx, by), best = max(scores.items(), key=lambda kv: kv[1])
+        far = [v for (dx, dy), v in scores.items() if max(abs(dx - bx), abs(dy - by)) > 2]
+        second = max(far) if far else float("nan")
+        t = np.array([bx, by], np.float64) * f
+    return t, best, second
+
+
+def _robust_lk(
+    tmpl: np.ndarray, image: np.ndarray, start: np.ndarray, xs: np.ndarray, ys: np.ndarray, model: str,
+    cfg: FineAlignConfig, corners: np.ndarray, sigma_floor: float = 0.0,
+) -> _LKFit | None:
+    """Robust (Tukey) forward-additive Lucas-Kanade of ``image`` onto ``tmpl`` at the
+    template pixels ``xs, ys`` with a translation, rigid or similarity model.
+    ``start`` and the result map template to image coordinates. ``corner_std_px`` is the
+    nominal standard error (white noise, independent pixels) of the warped ``corners``."""
+    w = start.astype(np.float64).copy()
+    w /= w[2, 2]
+    gx_img = cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3, scale=1.0 / 8.0)
+    gy_img = cv2.Sobel(image, cv2.CV_32F, 0, 1, ksize=3, scale=1.0 / 8.0)
+    tv = tmpl[ys.astype(int), xs.astype(int)].astype(np.float64)
+    weight = np.ones_like(tv)
+    hess = np.eye(1)
+    sigma = 1.0
+    jac = np.zeros((len(xs), 1))
+    for _ in range(cfg.robust_iterations):
+        den = w[2, 0] * xs + w[2, 1] * ys + w[2, 2]
+        xw = (w[0, 0] * xs + w[0, 1] * ys + w[0, 2]) / den
+        yw = (w[1, 0] * xs + w[1, 1] * ys + w[1, 2]) / den
+        iv = _sample(image, xw, yw)
+        gx = _sample(gx_img, xw, yw)
+        gy = _sample(gy_img, xw, yw)
+        gain, offset = np.polyfit(iv, tv, 1)
+        r = gain * iv + offset - tv
+        mad = 1.4826 * float(np.median(np.abs(r - np.median(r)))) + 1e-6
+        sigma = max(mad, sigma_floor)
+        u = r / (cfg.robust_tukey * sigma)
+        weight = np.where(np.abs(u) < 1.0, (1.0 - u ** 2) ** 2, 0.0)
+        gx, gy = gain * gx, gain * gy
+        jac = _model_jacobian(model, gx, gy, xs, ys)
+        norm = np.sqrt((jac ** 2 * weight[:, None]).sum(axis=0)) + 1e-12
+        jn = jac / norm
+        hess_n = (jn * weight[:, None]).T @ jn
+        if np.linalg.cond(hess_n) > cfg.robust_max_condition:
+            return None
+        delta = np.linalg.solve(hess_n, -((jn * weight[:, None]).T @ r)) / norm
+        w = w + _increment(model, delta)
+        if model == "rigid":
+            a = w[:2, :2]
+            ang = math.atan2(a[1, 0] - a[0, 1], a[0, 0] + a[1, 1])
+            w[:2, :2] = [[math.cos(ang), -math.sin(ang)], [math.sin(ang), math.cos(ang)]]
+        w /= w[2, 2]
+        if np.abs(delta[-2:]).max() < cfg.robust_stop_px and \
+                (len(delta) == 2 or np.abs(delta[:-2]).max() * max(tmpl.shape) < cfg.robust_stop_px):
+            break
+    # information from the signal only: template gradients x image gradients (the noise
+    # of the two stills is independent and drops out; plain J'J would count noise as texture)
+    tg = cv2.Sobel(tmpl, cv2.CV_32F, 1, 0, ksize=3, scale=1.0 / 8.0), \
+        cv2.Sobel(tmpl, cv2.CV_32F, 0, 1, ksize=3, scale=1.0 / 8.0)
+    tx_, ty_ = (g[ys.astype(int), xs.astype(int)].astype(np.float64) for g in tg)
+    jt = _model_jacobian(model, tx_, ty_, xs, ys)
+    cross = (jt * weight[:, None]).T @ jac
+    hess = 0.5 * (cross + cross.T)
+    if np.linalg.eigvalsh(hess).min() <= 0:
+        return _LKFit(w.astype(np.float32), float((weight > 0).mean()), float("inf"), sigma)
+    cov = sigma ** 2 * np.linalg.inv(hess)
+    worst = 0.0
+    for cx, cy in corners:
+        if model == "translation":
+            d = np.eye(2)
+        elif model == "rigid":
+            d = np.array([[-cy, 1.0, 0.0], [cx, 0.0, 1.0]])
+        else:
+            d = np.array([[cx, -cy, 1.0, 0.0], [cy, cx, 0.0, 1.0]])
+        worst = max(worst, float(np.trace(d @ cov @ d.T)))
+    return _LKFit(w.astype(np.float32), float((weight > 0).mean()), math.sqrt(max(worst, 0.0)), sigma)
+
+
+def _model_jacobian(model: str, gx: np.ndarray, gy: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    """Columns d(grey)/d(parameter) of the translation / rigid / similarity models."""
+    if model == "translation":
+        return np.stack([gx, gy], axis=1)
+    if model == "rigid":
+        return np.stack([gy * xs - gx * ys, gx, gy], axis=1)
+    return np.stack([gx * xs + gy * ys, gy * xs - gx * ys, gx, gy], axis=1)
+
+
+def _increment(model: str, delta: np.ndarray) -> np.ndarray:
+    """3x3 additive warp update of a parameter step."""
+    if model == "translation":
+        tx, ty = delta
+        return np.array([[0, 0, tx], [0, 0, ty], [0, 0, 0]], np.float64)
+    if model == "rigid":
+        b, tx, ty = delta
+        return np.array([[0, -b, tx], [b, 0, ty], [0, 0, 0]], np.float64)
+    a, b, tx, ty = delta
+    return np.array([[a, -b, tx], [b, a, ty], [0, 0, 0]], np.float64)
+
+
+def _pixels(mask: np.ndarray, max_pixels: int) -> tuple[np.ndarray, np.ndarray]:
+    ys, xs = np.nonzero(mask)
+    step = max(1, len(xs) // max(1, max_pixels))
+    return xs[::step].astype(np.float64), ys[::step].astype(np.float64)
+
+
+def _box_corners(box: tuple[int, int, int, int]) -> np.ndarray:
+    x0, y0, x1, y1 = box
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float64)
+
+
+def _mat_alignment(
+    before: np.ndarray, after: np.ndarray, grey_b: np.ndarray, grey_a: np.ndarray, start: np.ndarray,
+    box_b: tuple[int, int, int, int], box_a: tuple[int, int, int, int], cfg: FineAlignConfig, px_per_mm: float,
+    masks: tuple[np.ndarray, np.ndarray] | None = None,
+) -> _MatFit:
+    """Camera motion from the mat texture (see ``align_stills``)."""
+    shape = grey_b.shape
+    guard = max(1, int(round(cfg.mat_guard_mm * px_per_mm)))
+    search = max(2.0, cfg.mat_search_mm * px_per_mm)
+    hp_sigma = max(2.0, cfg.mat_highpass_mm * px_per_mm)
+    mat_b, mat_a = masks if masks is not None else _mat_masks(before, after)
+    hp_b = _highpass(grey_b, cfg.robust_blur_px, hp_sigma, mat_b)
+    hp_a = _highpass(grey_a, cfg.robust_blur_px, hp_sigma, mat_a)
+    valid = _valid(box_b, box_a, start, shape, cfg.border_margin_px + int(search)) > 0
+    # 1. integer search around the start (the start may follow a stick that moved)
+    wide = _reference_mask(mat_b, mat_a, start, valid, guard, guard + int(math.ceil(search)))
+    aligned_hp = cv2.warpPerspective(hp_a, start.astype(np.float32), (shape[1], shape[0]),
+                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    t, peak, second = _search_shift(hp_b, aligned_hp, wide, search)
+    warp = start.astype(np.float64) @ np.array([[1, 0, t[0]], [0, 1, t[1]], [0, 0, 1]], np.float64)
+    # 2. reference pixels with the improved warp; robust fits, least flexible model first
+    valid = _valid(box_b, box_a, warp, shape, cfg.border_margin_px) > 0
+    ref = _reference_mask(mat_b, mat_a, warp, valid, guard, guard + 1)
+    corners = _box_corners(box_b)
+    quality: dict[str, Any] = {"search_shift_px": [float(t[0]), float(t[1])], "search_peak": peak,
+                               "search_second": second, "reference_fraction": float(ref.mean())}
+    xs, ys = _pixels(ref, cfg.robust_max_pixels)
+    fits: dict[str, _LKFit] = {}
+    current = warp
+    if len(xs) >= 50:
+        for model in _MAT_MODELS:
+            fit = _robust_lk(hp_b, hp_a, current, xs, ys, model, cfg, corners)
+            if fit is None:
+                break
+            fits[model] = fit
+            current = fit.warp
+    if not fits:
+        quality["reason"] = "too little mat to fit"
+        return _MatFit(warp.astype(np.float32), "translation", False, quality)
+    chosen = "translation" if "translation" in fits else next(iter(fits))
+    min_change = cfg.model_min_change_mm * px_per_mm
+    for model in _MAT_MODELS[1:]:
+        if model not in fits:
+            break
+        change = _corner_disagreement(fits[chosen].warp, fits[model].warp, box_b)
+        if np.isfinite(fits[model].corner_std_px) and change > max(min_change, 3.0 * fits[model].corner_std_px):
+            chosen = model
+    fit = fits[chosen]
+    # 3. how much texture is there: local signal energy (before x aligned-after gradients)
+    textured = _textured(hp_b, hp_a, fit.warp, cfg) & ref
+    n_px = float((box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
+    x0, y0, x1, y1 = box_b
+    cells = 0
+    for i in range(3):
+        for j in range(3):
+            cy0, cy1 = y0 + (y1 - y0) * i // 3, y0 + (y1 - y0) * (i + 1) // 3
+            cx0, cx1 = x0 + (x1 - x0) * j // 3, x0 + (x1 - x0) * (j + 1) // 3
+            cell = textured[cy0:cy1, cx0:cx1]
+            cells += int(cell.size > 0 and cell.mean() >= 0.05)
+    quality.update({"texture_fraction": float(textured.sum() / n_px), "texture_cells": cells,
+                    "corner_error_px": fit.corner_std_px, "residual_grey": fit.sigma, "kept": fit.kept,
+                    "models": {m: f.corner_std_px for m, f in fits.items()}})
+    reasons = []
+    if quality["texture_fraction"] < cfg.min_texture_fraction:
+        reasons.append(f"textured mat {100 * quality['texture_fraction']:.1f}% of the picture "
+                       f"< {100 * cfg.min_texture_fraction:.1f}%")
+    if cells < cfg.min_texture_cells:
+        reasons.append(f"texture in {cells} of 9 picture cells < {cfg.min_texture_cells}")
+    if not fit.corner_std_px <= cfg.reference_max_error_mm * px_per_mm:
+        reasons.append(f"corner precision {fit.corner_std_px / px_per_mm:.3f} mm > {cfg.reference_max_error_mm} mm")
+    quality["reason"] = "; ".join(reasons)
+    ok = not reasons
+    # enough texture to fit (only the precision gate may fail): the mat warp is still the
+    # better coordinate system than the sticks; its local residuals show where it is off
+    quality["usable_texture"] = len(reasons) == int(not fit.corner_std_px <= cfg.reference_max_error_mm * px_per_mm)
+    if quality["usable_texture"]:
+        cells_res = _cell_residuals(hp_b, hp_a, fit.warp, ref, box_b, cfg)
+        quality["mat_cells"] = cells_res
+        quality["mat_residual_px"] = max((math.hypot(c[2], c[3]) for c in cells_res), default=None)
+    return _MatFit(fit.warp, chosen, ok, quality)
+
+
+def _textured(hp_b: np.ndarray, hp_a: np.ndarray, warp: np.ndarray, cfg: FineAlignConfig) -> np.ndarray:
+    """Pixels whose texture is seen in both stills: the local mean (Gaussian, 2 px) of the
+    product of the before and the aligned after gradients is at least
+    ``texture_min_gradient`` squared (noise is independent in the two stills and averages out)."""
+    h, w = hp_b.shape
+    aligned = cv2.warpPerspective(hp_a, warp.astype(np.float32), (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                  borderMode=cv2.BORDER_REPLICATE)
+    bx = cv2.Sobel(hp_b, cv2.CV_32F, 1, 0, ksize=3, scale=1.0 / 8.0)
+    by = cv2.Sobel(hp_b, cv2.CV_32F, 0, 1, ksize=3, scale=1.0 / 8.0)
+    ax = cv2.Sobel(aligned, cv2.CV_32F, 1, 0, ksize=3, scale=1.0 / 8.0)
+    ay = cv2.Sobel(aligned, cv2.CV_32F, 0, 1, ksize=3, scale=1.0 / 8.0)
+    energy = cv2.GaussianBlur(bx * ax + by * ay, (0, 0), 2.0)
+    return energy >= cfg.texture_min_gradient ** 2
+
+
+def _cell_residuals(
+    hp_b: np.ndarray, hp_a: np.ndarray, warp: np.ndarray, ref: np.ndarray, box: tuple[int, int, int, int],
+    cfg: FineAlignConfig,
+) -> list[list[float]]:
+    """Local translation of the mat left after the global fit, per cell of a 3x3 grid
+    with at least ``cell_min_pixels`` reference pixels: ``[x, y, dx, dy]`` (cell centre and
+    residual, px). The spread of these is the registration-error envelope (a camera tilt,
+    the lens, cloth that was pulled)."""
+    x0, y0, x1, y1 = box
+    out: list[list[float]] = []
+    for i in range(3):
+        for j in range(3):
+            cell = np.zeros_like(ref)
+            cy0, cy1 = y0 + (y1 - y0) * i // 3, y0 + (y1 - y0) * (i + 1) // 3
+            cx0, cx1 = x0 + (x1 - x0) * j // 3, x0 + (x1 - x0) * (j + 1) // 3
+            cell[cy0:cy1, cx0:cx1] = ref[cy0:cy1, cx0:cx1]
+            if cell.sum() < cfg.cell_min_pixels:
+                continue
+            xs, ys = _pixels(cell, cfg.robust_max_pixels // 4)
+            centre = np.array([[(cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0]])
+            fit = _robust_lk(hp_b, hp_a, warp, xs, ys, "translation", cfg, centre)
+            if fit is None:
+                continue
+            c = np.array([centre[0, 0], centre[0, 1], 1.0])
+            p1, p2 = warp.astype(np.float64) @ c, fit.warp.astype(np.float64) @ c
+            out.append([float(c[0]), float(c[1]), float(p2[0] / p2[2] - p1[0] / p1[2]),
+                        float(p2[1] / p2[2] - p1[1] / p1[2])])
+    return out
+
+
+def residual_at(cells: list[list[float]] | None, point: Any) -> float | None:
+    """Registration-error envelope (px) at ``point`` from the cell residuals
+    (``quality['mat_cells']``): the larger of the residual of the nearest cell and a
+    quadratic vector field fitted to all cells (a camera tilt leaves a residual that grows
+    smoothly towards the picture border, also beyond the outer cell centres). With fewer
+    than 6 cells: the largest cell residual."""
+    if not cells:
+        return None
+    arr = np.asarray(cells, np.float64)
+    mags = np.hypot(arr[:, 2], arr[:, 3])
+    if len(arr) < 6:
+        return float(mags.max())
+    nearest = float(mags[int(np.argmin(np.hypot(arr[:, 0] - point[0], arr[:, 1] - point[1])))])
+    cx, cy = arr[:, 0].mean(), arr[:, 1].mean()
+    sx = max(float(np.ptp(arr[:, 0])), 1.0)
+    sy = max(float(np.ptp(arr[:, 1])), 1.0)
+
+    def basis(x: Any, y: Any) -> np.ndarray:
+        u, v = (np.asarray(x, np.float64) - cx) / sx, (np.asarray(y, np.float64) - cy) / sy
+        return np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=-1)
+
+    coef, *_ = np.linalg.lstsq(basis(arr[:, 0], arr[:, 1]), arr[:, 2:], rcond=None)
+    fitted = basis(point[0], point[1]) @ coef
+    return float(max(nearest, float(np.hypot(fitted[0], fitted[1]))))
+
+
+def _stick_check(
+    before: np.ndarray, after: np.ndarray, grey_b: np.ndarray, grey_a: np.ndarray, warp: np.ndarray,
+    box_b: tuple[int, int, int, int], box_a: tuple[int, int, int, int], cfg: FineAlignConfig, px_per_mm: float,
+    masks: tuple[np.ndarray, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Common shift (px) of the stick pixels relative to the reference warp
+    (``stick_shift_px``): robust (Tukey) translation on the pixels that are stick in both
+    stills, so the majority of the sticks decides. Only directions the sticks constrain
+    are reported (parallel sticks cannot show a shift along themselves). Small common
+    shifts (a few px: cloth that slid, all sticks moved together) are what this checks;
+    a single stick that moved far is left to the per-stick measurement."""
+    shape = grey_b.shape
+    mat_b, mat_a = masks if masks is not None else _mat_masks(before, after)
+    h, w = shape
+    a_in_b = cv2.warpPerspective((~mat_a).astype(np.uint8), warp.astype(np.float32), (w, h),
+                                 flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderValue=0) > 0
+    valid = _valid(box_b, box_a, warp, shape, cfg.border_margin_px) > 0
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    sticks = valid & (cv2.dilate(((~mat_b) & a_in_b).astype(np.uint8), k) > 0)
+    if sticks.sum() < 100:
+        return {"stick_shift_px": None}
+    gb = cv2.GaussianBlur(grey_b, (0, 0), max(cfg.robust_blur_px, 1.5))
+    ga = cv2.GaussianBlur(grey_a, (0, 0), max(cfg.robust_blur_px, 1.5))
+    xs, ys = _pixels(sticks, cfg.robust_max_pixels)
+    shift, directions = _constrained_translation(gb, ga, warp, xs, ys, cfg)
+    return {"stick_shift_px": float(np.linalg.norm(shift)), "stick_shift_directions": directions}
+
+
+def _constrained_translation(
+    tmpl: np.ndarray, image: np.ndarray, warp: np.ndarray, xs: np.ndarray, ys: np.ndarray, cfg: FineAlignConfig,
+    min_ratio: float = 0.2,
+) -> tuple[np.ndarray, int]:
+    """Robust (Tukey) Lucas-Kanade translation of ``image`` onto ``tmpl`` after ``warp``,
+    updated only along the directions whose information is at least ``min_ratio`` of the
+    strongest (along nearly parallel sticks nothing can be seen). Returns the shift (px)
+    and the number of directions used."""
+    w = warp.astype(np.float64)
+    tv = tmpl[ys.astype(int), xs.astype(int)].astype(np.float64)
+    gx_img = cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3, scale=1.0 / 8.0)
+    gy_img = cv2.Sobel(image, cv2.CV_32F, 0, 1, ksize=3, scale=1.0 / 8.0)
+    den = w[2, 0] * xs + w[2, 1] * ys + w[2, 2]
+    xw0 = (w[0, 0] * xs + w[0, 1] * ys + w[0, 2]) / den
+    yw0 = (w[1, 0] * xs + w[1, 1] * ys + w[1, 2]) / den
+    t = np.zeros(2)
+    used = 0
+    for _ in range(cfg.robust_iterations):
+        xw, yw = xw0 + t[0], yw0 + t[1]
+        iv = _sample(image, xw, yw)
+        gx, gy = _sample(gx_img, xw, yw), _sample(gy_img, xw, yw)
+        r = iv - tv
+        sigma = max(1.4826 * float(np.median(np.abs(r - np.median(r)))), cfg.robust_sigma_grey)
+        u = r / (cfg.robust_tukey * sigma)
+        wt = np.where(np.abs(u) < 1.0, (1.0 - u ** 2) ** 2, 0.0)
+        hess = np.array([[(wt * gx * gx).sum(), (wt * gx * gy).sum()], [(wt * gx * gy).sum(), (wt * gy * gy).sum()]])
+        rhs = -np.array([(wt * gx * r).sum(), (wt * gy * r).sum()])
+        vals, vecs = np.linalg.eigh(hess)
+        if vals.max() <= 0:
+            break
+        keep = vals >= min_ratio * vals.max()
+        used = int(keep.sum())
+        delta = sum(vecs[:, i] * (vecs[:, i] @ rhs) / vals[i] for i in range(2) if keep[i])
+        t = t + delta
+        if np.abs(delta).max() < cfg.robust_stop_px:
+            break
+    return t, used
 
 
 def _changed(grey_b: np.ndarray, grey_a: np.ndarray, warp: np.ndarray, cfg: FineAlignConfig,
@@ -305,11 +827,13 @@ def _changed(grey_b: np.ndarray, grey_a: np.ndarray, warp: np.ndarray, cfg: Fine
     return changed
 
 
-def _stick_region(before: np.ndarray, cfg: FineAlignConfig) -> np.ndarray:
+def _stick_region(before: np.ndarray, cfg: FineAlignConfig, nonmat_mask: np.ndarray | None = None) -> np.ndarray:
     """Boolean mask of the neighbourhood (``stick_region_px``) of the non-mat pixels."""
     from mikado.mat import estimate_mat, mat_mask  # local import: mat does not depend on align
     img = _u8(before)
-    nonmat = (~mat_mask(img, estimate_mat(img))).astype(np.uint8)
+    if nonmat_mask is None:
+        nonmat_mask = ~mat_mask(img, estimate_mat(img))
+    nonmat = nonmat_mask.astype(np.uint8)
     x0, y0, x1, y1 = _picture_box(img, cfg.letterbox_level)
     inside = np.zeros_like(nonmat)
     inside[y0:y1, x0:x1] = 1

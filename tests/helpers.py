@@ -32,6 +32,7 @@ def make_stick(
 from dataclasses import dataclass  # noqa: E402
 import math  # noqa: E402
 
+import cv2  # noqa: E402
 from scipy.special import ndtr  # noqa: E402
 
 PX_PER_MM = 4.0
@@ -73,13 +74,30 @@ class SceneStick:
                                class_name=self.colour)
 
 
-def render_mat(height: int, width: int, seed: int = 0) -> np.ndarray:
-    """Mat with soft shading: a smooth brightness field plus a desaturated sheen patch."""
+MAT_TEXTURE = 3.0                      # grey-level spread of the cloth texture (fibres, small folds)
+
+
+def mat_texture(height: int, width: int, seed: int = 0, amplitude: float = MAT_TEXTURE) -> np.ndarray:
+    """Static cloth texture (relative brightness, about ``amplitude`` grey levels on the
+    mat): fine fibres (1.2 px) plus soft folds (6 px). Zero when ``amplitude`` is 0."""
+    if amplitude <= 0:
+        return np.zeros((height, width), np.float32)
+    rng = np.random.default_rng(10_000 + seed)
+    fine = cv2.GaussianBlur(rng.normal(0, 1, (height, width)).astype(np.float32), (0, 0), 1.2)
+    folds = cv2.GaussianBlur(rng.normal(0, 1, (height, width)).astype(np.float32), (0, 0), 6.0)
+    tex = fine / (fine.std() + 1e-9) + 0.7 * folds / (folds.std() + 1e-9)
+    return (tex / tex.std() * amplitude / 150.0).astype(np.float32)
+
+
+def render_mat(height: int, width: int, seed: int = 0, texture: float = MAT_TEXTURE) -> np.ndarray:
+    """Mat with soft shading: a smooth brightness field, a desaturated sheen patch and a
+    static cloth texture of about ``texture`` grey levels (0: a mat without texture)."""
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     yn, xn = yy / height, xx / width
     phase = rng.uniform(0, math.pi)
     gain = 0.85 + 0.2 * np.sin(math.pi * xn + phase) * np.cos(0.7 * math.pi * yn) - 0.15 * (yn - 0.5)
+    gain = gain + mat_texture(height, width, seed, texture)
     sheen_c = rng.uniform(0.2, 0.8, size=2)
     sheen = 45.0 * np.exp(-(((xn - sheen_c[0]) / 0.15) ** 2 + ((yn - sheen_c[1]) / 0.1) ** 2))
     img = np.empty((height, width, 3), np.float32)
@@ -96,13 +114,14 @@ def render_scene(
     psf_px: float = 1.0,
     noise: float = 2.0,
     seed: int = 0,
+    texture: float = MAT_TEXTURE,
 ) -> np.ndarray:
     """Render sticks (list order = z order, later on top) over a shaded mat.
 
     Returns a uint8 BGR image. Sticks may extend beyond the image (cut by the border).
     """
     rng = np.random.default_rng(seed)
-    img = render_mat(height, width, seed)
+    img = render_mat(height, width, seed, texture)
     w_px, tip_px = STICK_WIDTH_MM * px_per_mm, TIP_LENGTH_MM * px_per_mm
     wood = np.array(WOOD_BGR, np.float32)
     for st in sticks:
@@ -177,6 +196,7 @@ def render_still(
     offset: float = 0.0,
     shading: tuple[float, float, float, float] | None = None,
     hand: tuple[float, float, float] | None = None,
+    texture: float = MAT_TEXTURE,
 ) -> np.ndarray:
     """A float32 still (like an average of frames) of ``sticks`` on the mat.
 
@@ -186,7 +206,8 @@ def render_still(
     ``hand = (x, y, radius_px)`` draws a skin-coloured disc (a hand).
     The mat is the same for every ``mat_seed``; the noise depends on ``seed``.
     """
-    img = render_scene(sticks, height, width, px_per_mm, noise=0.0, seed=mat_seed).astype(np.float32)
+    img = render_scene(sticks, height, width, px_per_mm, noise=0.0, seed=mat_seed,
+                       texture=texture).astype(np.float32)
     if camera is not None:
         img = cv2.warpPerspective(img, np.asarray(camera, np.float64), (width, height), flags=cv2.INTER_CUBIC,
                                   borderMode=cv2.BORDER_REFLECT)

@@ -12,22 +12,32 @@ Method (ported from ``docs/prototypes/edge_measurement_sim.py``, functions ``lk`
    the valid area, footprint of a taken stick). The centre of the edge pair is
    tracked from station to station and followed with a gentle polynomial (sticks bow
    a little), so the profiles stay centred and never jump to a neighbour.
-2. **Start.** Per station the after-profile is searched over ``search_mm`` with a
-   normalised cross-correlation; a robust line through these shifts is the start.
-   This is what lets the measurement follow movements of several millimetres
-   (the one-step normal flow of ``mikado.change`` saturates near 2 mm).
+2. **Bounded search.** Per station the after-profile is searched over ``search_mm``
+   (wider than a stick) for the best normalised profile correlation. The best must
+   reach ``min_correlation`` and the best peak farther than half a stick width from it
+   must be at least ``search_margin`` worse; when fewer than ``min_distinct_fraction``
+   of the stations are distinct the stretch is not measured (a neighbour of the same
+   wood could be taken for the stick). A robust line through these shifts is the start.
+   This lets the measurement follow movements of several millimetres (a 4 mm push
+   reads 4 mm, not the 2 mm of a Lucas-Kanade step from zero).
 3. **Refine.** Gain/offset-normalised 1-D Lucas-Kanade per station, iterated: the
    after-profile is re-sampled at the current estimate of ``shift(s) = a + b*s``
    until the update is negligible; ``a, b`` come from a robust (Huber) weighted
    least-squares fit with the gradient energy of each station as weight.
-4. **Report.** The displacement is evaluated only inside the observed stretch: at
+4. **Consistency.** The same fit on each edge alone (half profiles) and in the
+   reverse direction (after -> before) must agree with the result at both ends of the
+   stretch within ``consistency_mm`` (or three combined standard errors); otherwise the
+   stretch is not measured (a shadow, a neighbour or a deformed edge, not one rigid stick).
+5. **Report.** The displacement is evaluated only inside the observed stretch: at
    its two ends, the larger one is reported (never extrapolated beyond it), with
-   its standard error from the fit and the ratio ``z``. Neighbouring stations are
-   not independent (interpolation, video compression blocks): the covariance is
-   scaled by ``correlation_length_mm / station_step_mm`` when that is above one.
-   The residual scale has a floor from the noise of the stills (``noise_grey``,
-   difference of two stills), so that a few stations that agree by chance do not
-   give a vanishing standard error.
+   its standard error from the fit and the ratio ``score`` = displacement / standard
+   error. The score is a *measurement score*, not a statistical significance or a
+   probability: errors shared by all stations (registration, scale) are not in it.
+   Neighbouring stations are not independent (interpolation, video compression
+   blocks): the covariance is scaled by ``correlation_length_mm / station_step_mm``
+   when that is above one. The residual scale has a floor from the noise of the
+   stills (``noise_grey``, difference of two stills), so that a few stations that
+   agree by chance do not give a vanishing standard error.
 
 ``find_stretch`` snaps a rough line (a stage-1 candidate) onto its stick and tracks
 the stick in both directions while the before-still shows it, bridging crossings;
@@ -65,6 +75,10 @@ class MeasureConfig:
     centre_search_mm: float = 1.5
     find_search_mm: float = 4.0
     search_mm: float = 6.0
+    min_correlation: float = 0.7
+    search_margin: float = 0.1
+    min_distinct_fraction: float = 0.5
+    consistency_mm: float = 0.1
     min_edge_gradient: float = 6.0
     min_pair_width: float = 0.6
     max_pair_width: float = 1.5
@@ -108,11 +122,14 @@ class StretchMeasurement:
     Attributes:
         p1, p2: Ends of the observed stretch (first and last used station), pixels.
         displacement_mm: Largest |shift| at the two ends of the stretch.
-        standard_error_mm: Standard error of that value.
-        z: ``displacement_mm / standard_error_mm``.
+        standard_error_mm: Standard error of that value (nominal: from the fit, inflated for
+            correlated stations; not a calibrated uncertainty).
+        score: ``displacement_mm / standard_error_mm``, a measurement score (not a
+            statistical significance: shared registration errors are not in it).
         end_shifts_mm: Signed shift (along the stick normal) at ``p1`` and ``p2``.
         n_stations: Stations used (clean, see module docstring).
         stretch_length_mm: Distance between the first and the last used station.
+        observed_mm: Length actually observed: used stations times the station step.
         rotation_deg: Turn of the stretch implied by the fit (``atan(b)``).
         iterations: Lucas-Kanade iterations until convergence.
     """
@@ -121,12 +138,13 @@ class StretchMeasurement:
     p2: tuple[float, float]
     displacement_mm: float
     standard_error_mm: float
-    z: float
+    score: float
     end_shifts_mm: tuple[float, float]
     n_stations: int
     stretch_length_mm: float
     rotation_deg: float = 0.0
     iterations: int = 0
+    observed_mm: float = 0.0
 
 
 @dataclass
@@ -486,11 +504,59 @@ def wls_line(s: np.ndarray, d: np.ndarray, e: np.ndarray, k: float = 1.5,
     return coef, sig2 * np.linalg.inv(normal)
 
 
+@dataclass
+class _ShiftFit:
+    a: float
+    b: float
+    cov: np.ndarray
+    iterations: int
+
+
+def _fit_shift(
+    tmpl_img: np.ndarray, target_img: np.ndarray, origin: np.ndarray, u: np.ndarray, s: np.ndarray,
+    c_tmpl: np.ndarray, c_target: np.ndarray, t: np.ndarray, cfg: MeasureConfig, start: tuple[float, float],
+    columns: np.ndarray | None = None,
+) -> _ShiftFit:
+    """Lucas-Kanade of the target profiles (centred at ``c_target + a + b*s``) onto the
+    template profiles (centred at ``c_tmpl``), from ``start = (a, b)``; ``columns``
+    restricts the profile samples (one edge only)."""
+    step = cfg.sample_step_px
+    pb = _sample(tmpl_img, origin, u, s[:, None], c_tmpl[:, None] + t[None, :]).astype(np.float64)
+    if columns is not None:
+        pb = pb[:, columns]
+    a, b = start
+    cov = np.eye(2)
+    it = 0
+    for it in range(1, cfg.max_iterations + 1):
+        pa = _sample(target_img, origin, u, s[:, None], (c_target + a + b * s)[:, None] + t[None, :]).astype(np.float64)
+        if columns is not None:
+            pa = pa[:, columns]
+        d, e = lk(pb, pa, step)
+        (da, db), cov = wls_line(s, d, e, cfg.huber_k, min_sig2=2.0 * cfg.noise_grey ** 2)
+        a += da
+        b += db
+        if abs(da) < cfg.stop_px and abs(db) * max(np.abs(s).max(), 1.0) < cfg.stop_px:
+            break
+    inflate = max(1.0, cfg.correlation_length_mm / cfg.station_step_mm)
+    return _ShiftFit(float(a), float(b), cov * inflate, it)
+
+
+def _at(fit: _ShiftFit, s_end: float) -> tuple[float, float]:
+    """Shift and its standard error at ``s_end``."""
+    var = fit.cov[0, 0] + 2 * s_end * fit.cov[0, 1] + s_end ** 2 * fit.cov[1, 1]
+    return fit.a + fit.b * s_end, math.sqrt(max(var, 1e-12))
+
+
 def measure_stretch(
     before_grey: np.ndarray, after_grey: np.ndarray, stretch: Stretch, px_per_mm: float,
     config: MeasureConfig | None = None,
 ) -> StretchMeasurement | None:
-    """Measure the sideways movement of a stretch (see module docstring)."""
+    """Measure the sideways movement of a stretch (see module docstring).
+
+    Returns None (the stretch is not measured) when too few stations remain, when the
+    bounded search is ambiguous (the second-best correlation peak is not clearly worse
+    than the best), or when the two edges or the reverse direction (after -> before)
+    disagree with the result."""
     cfg = config or MeasureConfig()
     clean = stretch.clean
     s = stretch.survey.s[clean]
@@ -503,52 +569,63 @@ def measure_stretch(
     half = _half_width(px_per_mm, cfg)
     t = np.arange(-half, half + 1e-9, step)
     pb = _sample(before_grey, origin, u, s[:, None], c[:, None] + t[None, :]).astype(np.float64)
-    # start: normalised cross-correlation over +- search_mm per station, robust line
+    # 1. bounded search: normalised correlation over +- search_mm (wider than a stick) per
+    # station; the second-best peak (more than half a stick width away) must be clearly worse
     search = cfg.search_mm * px_per_mm
     k_max = int(math.ceil(search / step))
     t_wide = np.arange(-half - k_max * step, half + k_max * step + 1e-9, step)
     pa_wide = _sample(after_grey, origin, u, s[:, None], c[:, None] + t_wide[None, :]).astype(np.float64)
-    shift0 = _ncc_shift(pb, pa_wide, len(t), step)
-    (a, b), _ = wls_line(s, shift0, np.ones_like(shift0), cfg.huber_k)
-    cov = np.eye(2)
-    it = 0
-    for it in range(1, cfg.max_iterations + 1):
-        pa = _sample(after_grey, origin, u, s[:, None], (c + a + b * s)[:, None] + t[None, :]).astype(np.float64)
-        d, e = lk(pb, pa, step)
-        (da, db), cov = wls_line(s, d, e, cfg.huber_k, min_sig2=2.0 * cfg.noise_grey ** 2)
-        a += da
-        b += db
-        if abs(da) < cfg.stop_px and abs(db) * max(np.abs(s).max(), 1.0) < cfg.stop_px:
-            break
-    inflate = max(1.0, cfg.correlation_length_mm / cfg.station_step_mm)
-    cov = cov * inflate
-    best = None
+    shift0, best, second = _ncc_shift(pb, pa_wide, len(t), step, 0.5 * cfg.width_mm * px_per_mm)
+    distinct = (best >= cfg.min_correlation) & (best - second >= cfg.search_margin)
+    if distinct.sum() < max(cfg.min_stations, cfg.min_distinct_fraction * len(s)):
+        logger.debug("stretch not measured: search ambiguous at %d of %d stations", int((~distinct).sum()), len(s))
+        return None
+    (a0, b0), _ = wls_line(s[distinct], shift0[distinct], np.ones(int(distinct.sum())), cfg.huber_k)
+    # 2. refine (Lucas-Kanade), 3. check both edges and the reverse direction
+    fit = _fit_shift(before_grey, after_grey, origin, u, s, c, c, t, cfg, (a0, b0))
+    tol = cfg.consistency_mm * px_per_mm
+    checks = [_fit_shift(before_grey, after_grey, origin, u, s, c, c, t, cfg, (fit.a, fit.b), t < 0),
+              _fit_shift(before_grey, after_grey, origin, u, s, c, c, t, cfg, (fit.a, fit.b), t > 0)]
+    rev = _fit_shift(after_grey, before_grey, origin, u, s, c + fit.a + fit.b * s, c + fit.a + fit.b * s, t, cfg,
+                     (-fit.a, -fit.b))
+    checks.append(_ShiftFit(-rev.a, -rev.b, rev.cov, rev.iterations))
+    for s_end in (s[0], s[-1]):
+        v, se = _at(fit, s_end)
+        for name, other in zip(("first edge", "second edge", "reverse"), checks):
+            w, se_o = _at(other, s_end)
+            if abs(w - v) > max(tol, 3.0 * math.hypot(se, se_o)):
+                logger.debug("stretch not measured: %s reads %.3f mm, both edges together %.3f mm",
+                             name, w / px_per_mm, v / px_per_mm)
+                return None
+    best_end = None
     ends = []
     for s_end in (s[0], s[-1]):
-        v = a + b * s_end
-        var = cov[0, 0] + 2 * s_end * cov[0, 1] + s_end ** 2 * cov[1, 1]
-        se = math.sqrt(max(var, 1e-12))
+        v, se = _at(fit, s_end)
         ends.append(v)
-        if best is None or abs(v) > best[0]:
-            best = (abs(v), se)
-    disp, se = best
+        if best_end is None or abs(v) > best_end[0]:
+            best_end = (abs(v), se)
+    disp, se = best_end
     n = np.array([-u[1], u[0]])
     q1 = origin + u * s[0] + n * c[0]
     q2 = origin + u * s[-1] + n * c[-1]
     logger.debug("stretch %.0f mm, %d stations: shift %.3f / %.3f mm at the ends, s.e. %.4f mm, %d iterations",
-                 (s[-1] - s[0]) / px_per_mm, len(s), ends[0] / px_per_mm, ends[1] / px_per_mm, se / px_per_mm, it)
+                 (s[-1] - s[0]) / px_per_mm, len(s), ends[0] / px_per_mm, ends[1] / px_per_mm, se / px_per_mm,
+                 fit.iterations)
     return StretchMeasurement(
         p1=(float(q1[0]), float(q1[1])), p2=(float(q2[0]), float(q2[1])),
-        displacement_mm=disp / px_per_mm, standard_error_mm=se / px_per_mm, z=disp / se,
+        displacement_mm=disp / px_per_mm, standard_error_mm=se / px_per_mm, score=disp / se,
         end_shifts_mm=(float(ends[0] / px_per_mm), float(ends[1] / px_per_mm)),
         n_stations=int(len(s)), stretch_length_mm=float((s[-1] - s[0]) / px_per_mm),
-        rotation_deg=math.degrees(math.atan(b)), iterations=it,
+        rotation_deg=math.degrees(math.atan(fit.b)), iterations=fit.iterations,
+        observed_mm=float(len(s) * cfg.station_step_mm),
     )
 
 
-def _ncc_shift(pb: np.ndarray, pa_wide: np.ndarray, m: int, step: float) -> np.ndarray:
+def _ncc_shift(pb: np.ndarray, pa_wide: np.ndarray, m: int, step: float,
+               exclusion_px: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per station, the shift (px) of the after-profile with the best normalised
-    cross-correlation against the before-profile (``m`` samples), to a fraction of a sample."""
+    cross-correlation against the before-profile (``m`` samples), to a fraction of a
+    sample; also the best correlation and the best one farther than ``exclusion_px`` from it."""
     from numpy.lib.stride_tricks import sliding_window_view
     win = sliding_window_view(pa_wide, m, axis=1)                    # (n, K, m)
     bz = pb - pb.mean(axis=1, keepdims=True)
@@ -557,6 +634,10 @@ def _ncc_shift(pb: np.ndarray, pa_wide: np.ndarray, m: int, step: float) -> np.n
     wz = wz / (np.linalg.norm(wz, axis=2, keepdims=True) + 1e-9)
     ncc = np.einsum("nkm,nm->nk", wz, bz)
     k_best = np.argmax(ncc, axis=1)
+    rows_all = np.arange(len(k_best))
+    best = ncc[rows_all, k_best]
+    far = np.abs(np.arange(ncc.shape[1])[None, :] - k_best[:, None]) * step > exclusion_px
+    second = np.where(far, ncc, -1.0).max(axis=1)
     frac = np.zeros(len(k_best))
     inner = (k_best > 0) & (k_best < ncc.shape[1] - 1)
     rows = np.nonzero(inner)[0]
@@ -564,7 +645,7 @@ def _ncc_shift(pb: np.ndarray, pa_wide: np.ndarray, m: int, step: float) -> np.n
     den = l - 2 * c0 + r
     frac[rows] = np.where(den < 0, 0.5 * (l - r) / np.where(den < 0, den, -1.0), 0.0)
     k_centre = (ncc.shape[1] - 1) / 2.0
-    return (k_best + frac - k_centre) * step
+    return (k_best + frac - k_centre) * step, best, second
 
 
 def measure_stick(

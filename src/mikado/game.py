@@ -5,7 +5,7 @@ A player keeps taking sticks until a fault. Every judged attempt is a
 
 | Status       | Effect |
 |--------------|--------|
-| ``ok``       | the colour points (``TurnResult.points``: 0 when the colour reading is not confident); the player goes on |
+| ``ok``       | the colour points (``TurnResult.points``); when the colour is unknown the points are *pending* (``pending_points``, ``resolve_points``), not 0; the player goes on |
 | ``fault``    | no points; the player's turn ends, the next player follows |
 | ``unclear``  | nothing changes; recorded for the players to decide (``decide``) |
 | ``not_judged`` | nothing changes; recorded for the players to decide |
@@ -47,6 +47,7 @@ class TurnRecord:
     points_scored: int = 0
     needs_decision: bool = False
     decided: str | None = None
+    points_pending: bool = False
 
 
 @dataclass
@@ -100,9 +101,12 @@ class GameManager:
     # ------------------------------------------------------------------
 
     def start_turn(self) -> None:
-        """Begin a new attempt of the current player (before-still taken)."""
+        """Begin a new attempt of the current player (before-still taken). An attempt that is
+        still open (``unfinished``) is not replaced: judge it again with ``record_result``."""
         if self.state.game_over:
             raise RuntimeError("Game is over")
+        if self.state.current_turn is not None:
+            raise RuntimeError("An attempt is still open (nothing taken yet); record its result first")
         self.state.turn_number += 1
         self.state.current_turn = TurnRecord(player_id=self.state.current_player.player_id,
                                              turn_number=self.state.turn_number)
@@ -114,6 +118,8 @@ class GameManager:
         turn = self.state.current_turn
         if turn is None:
             raise RuntimeError("No turn in progress — call start_turn() first")
+        if any(t.result is result for p in self.state.players for t in p.turns):
+            raise ValueError("this result is already recorded (a turn scores once)")
         player = self.state.current_player
         turn.result = result
         if result.status == STATUS_UNFINISHED:
@@ -122,9 +128,13 @@ class GameManager:
         if result.taken:
             turn.removed_stick_class = result.taken[0].colour
         if result.status == STATUS_OK:
-            turn.points_scored = result.points
-            player.score += result.points
-            logger.info("%s scored %d points (%s)", player.name, result.points, turn.removed_stick_class)
+            if result.points is None:
+                turn.points_pending = True
+                logger.info("%s: ok, colour unknown: points pending", player.name)
+            else:
+                turn.points_scored = result.points
+                player.score += result.points
+                logger.info("%s scored %d points (%s)", player.name, result.points, turn.removed_stick_class)
         elif result.status in (STATUS_UNCLEAR, STATUS_NOT_JUDGED):
             turn.needs_decision = True
             logger.info("%s: %s — the players decide (%s)", player.name, result.status, result.reason)
@@ -141,7 +151,7 @@ class GameManager:
     def decide(self, turn: TurnRecord, fault: bool) -> None:
         """The players' decision on an ``unclear`` / ``not_judged`` attempt of the
         current player: a fault ends the player's turn; otherwise the taken stick
-        scores its colour points (0 when unknown)."""
+        scores its colour points (pending when the colour is unknown)."""
         if not turn.needs_decision:
             raise ValueError("this attempt needs no decision")
         turn.needs_decision = False
@@ -155,10 +165,27 @@ class GameManager:
         if colour and colour != UNKNOWN_COLOUR:
             turn.points_scored = int(self.points_config.get(colour, 0))
             player.score += turn.points_scored
+        else:
+            turn.points_pending = True
+
+    def resolve_points(self, turn: TurnRecord, colour: str) -> None:
+        """The players name the colour of a taken stick whose points are pending."""
+        if not turn.points_pending:
+            raise ValueError("this attempt has no pending points")
+        if colour not in self.points_config:
+            raise ValueError(f"unknown colour {colour!r}")
+        turn.points_pending = False
+        turn.removed_stick_class = colour
+        turn.points_scored = int(self.points_config[colour])
+        self.state.players[turn.player_id].score += turn.points_scored
 
     def pending_decisions(self) -> list[TurnRecord]:
         """Attempts that wait for the players' decision."""
         return [t for p in self.state.players for t in p.turns if t.needs_decision]
+
+    def pending_points(self) -> list[TurnRecord]:
+        """Legal takes whose points wait for the colour (unknown to the judge)."""
+        return [t for p in self.state.players for t in p.turns if t.points_pending]
 
     def next_turn(self) -> None:
         """Advance to the next player's turn."""

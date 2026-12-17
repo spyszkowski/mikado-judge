@@ -38,25 +38,27 @@ class ColourConfig:
     """Window layout and classifier parameters (``colour`` section of judge.yaml)."""
 
     body_window: tuple[float, float] = (0.35, 0.65)
-    tip_window: tuple[float, float] = (0.04, 0.11)
+    tip_window: tuple[float, float] = (0.3, 0.85)
     strip_halfwidth_mm: float = 0.5
     crossing_margin_mm: float = 0.3
     min_window_fraction: float = 0.5
     min_std: float = 1.0
     width_mm: float = 3.0
+    tip_length_mm: float = 23.0
     references: str | None = None
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "ColourConfig":
-        """Read the ``colour`` section (and ``sticks.width_mm``) of a judge.yaml dict."""
+        """Read the ``colour`` section (and ``sticks.width_mm`` / ``sticks.tip_length_mm``)."""
         section = dict(config.get("colour", {}) or {})
         values: dict[str, Any] = {k: v for k, v in section.items() if k in cls.__dataclass_fields__}
         for key in ("body_window", "tip_window"):
             if key in values:
                 values[key] = tuple(float(v) for v in values[key])
         sticks = config.get("sticks", {}) or {}
-        if "width_mm" in sticks:
-            values["width_mm"] = sticks["width_mm"]
+        for key in ("width_mm", "tip_length_mm"):
+            if key in sticks:
+                values[key] = sticks[key]
         return cls(**values)
 
 
@@ -66,17 +68,21 @@ def tip_features(
     others: list[Stick],
     px_per_mm: float,
     config: ColourConfig | None = None,
+    exclude: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Colour feature ``(da*, db*, dL*)`` of a stick, or None when no tip is usable.
 
     The feature is the median Lab colour of a tip window minus the median Lab
-    colour of the body window (windows are fractions of the stick length). Of
-    the usable tips, the one with the larger chroma difference is taken.
+    colour of the body window. The tip windows lie at physical distances from each
+    end (``tip_window`` times ``tip_length_mm``: inside the paint, for any tip length);
+    the body window is a fraction of the stick length. Of the usable tips, the one
+    with the larger chroma difference is taken.
 
-    Pixels of a tip window that lie on another stick of ``others`` are not used
-    (that stick may lie on top); a tip with less than ``min_window_fraction`` of
-    its window left is unusable. Ends that were not seen on the mat
-    (``stick.hidden_ends``) are only used when no seen end is usable.
+    Pixels of a tip or the body window that lie on another stick of ``others`` or on
+    ``exclude`` (a boolean image mask, e.g. sticks that are still there after a stick
+    was taken) are not used; a window with less than ``min_window_fraction`` left is
+    unusable. Ends that were not seen on the mat (``stick.hidden_ends``) are only used
+    when no seen end is usable.
     """
     cfg = config or ColourConfig()
     p1, p2 = stick.endpoints
@@ -84,17 +90,36 @@ def tip_features(
     if length < 1.0:
         return None
     lab, xs, ys = _strip_lab(image_bgr, p1, p2, cfg.strip_halfwidth_mm * px_per_mm)
-    body = _window_median(lab, cfg.body_window, None)
-    t0, t1 = cfg.tip_window
-    windows = ((t0, t1), (1.0 - t1, 1.0 - t0))
     clearance = (cfg.width_mm / 2.0 + cfg.crossing_margin_mm) * px_per_mm
+    foreign = [o for o in others if o is not stick]
+
+    def free_of(cols: slice) -> np.ndarray:
+        free = ~_covered(xs[:, cols], ys[:, cols], foreign, clearance)
+        if exclude is not None:
+            h, w = exclude.shape[:2]
+            xi = np.clip(np.round(xs[:, cols]).astype(int), 0, w - 1)
+            yi = np.clip(np.round(ys[:, cols]).astype(int), 0, h - 1)
+            free &= ~exclude[yi, xi]
+        return free
+
+    n = lab.shape[1]
+    body_cols = _window_columns(n, cfg.body_window)
+    body_free = free_of(body_cols)
+    if body_free.mean() < cfg.min_window_fraction:
+        return None
+    body = np.median(lab[:, body_cols][body_free], axis=0)
+    tip_px = cfg.tip_length_mm * px_per_mm / STRIP_STEP_PX
+    a0 = int(cfg.tip_window[0] * tip_px)
+    a1 = min(max(int(cfg.tip_window[1] * tip_px), a0 + 1), n // 2)
+    if a1 <= a0:
+        return None
+    windows = (slice(a0, a1), slice(n - a1, n - a0))
     candidates: list[tuple[bool, np.ndarray]] = []
-    for end, window in enumerate(windows):
-        cols = _window_columns(lab.shape[1], window)
-        free = ~_covered(xs[:, cols], ys[:, cols], [o for o in others if o is not stick], clearance)
+    for end, cols in enumerate(windows):
+        free = free_of(cols)
         if free.mean() < cfg.min_window_fraction:
             continue
-        diff = _window_median(lab, window, free) - body
+        diff = np.median(lab[:, cols][free], axis=0) - body
         candidates.append((stick.hidden_ends[end], np.array([diff[1], diff[2], diff[0]])))
     seen = [f for hidden, f in candidates if not hidden]
     usable = seen or [f for _, f in candidates]
@@ -260,12 +285,6 @@ def _strip_lab(
 def _window_columns(n: int, window: tuple[float, float]) -> slice:
     i0 = int(window[0] * n)
     return slice(i0, max(int(window[1] * n), i0 + 1))
-
-
-def _window_median(lab: np.ndarray, window: tuple[float, float], keep: np.ndarray | None) -> np.ndarray:
-    values = lab[:, _window_columns(lab.shape[1], window)]
-    values = values.reshape(-1, 3) if keep is None else values[keep]
-    return np.median(values, axis=0)
 
 
 def _covered(xs: np.ndarray, ys: np.ndarray, others: list[Stick], clearance: float) -> np.ndarray:
