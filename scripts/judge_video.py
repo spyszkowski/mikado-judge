@@ -50,7 +50,7 @@ from mikado.turn import (  # noqa: E402
     prepare_or_reason,
 )
 from mikado.visualize import (  # noqa: E402
-    contact_sheet, draw_turn_panel, reel_caption, reel_table_card, reel_title_card, reel_verdict_card,
+    contact_sheet, draw_turn_panel, reel_caption, reel_table_card, reel_title_card, reel_verdict_card, table_detail,
     short_banner, tip_crops,
 )
 
@@ -348,7 +348,7 @@ def _markdown(rows: list[dict[str, Any]], scale: float, source: str, score: str)
             f"{r['status']} | {r['colour']} | {points} |"
         )
     lines += ["", "Reasons:", ""] + [f"- Turn {r['turn']}: {r['reason']}" for r in rows]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines).replace("+-", "\u00b1") + "\n"      # the plus-minus sign; the JSON keeps the sentence
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +368,7 @@ def write_slides(turns: list[Turn], selected: list[int], folder: Path, footnote:
             continue
         cv2.imwrite(str(folder / f"turn_{turn.index:02d}.png"),
                     reel_verdict_card(r, f"Turn {turn.index}", tally.text(), SLIDE_SIZE))
-        rows.append((f"Turn {turn.index}", r.status, short_banner(r), _short_detail(r)))
+        rows.append((f"Turn {turn.index}", r.status, short_banner(r), table_detail(r)))
     cv2.imwrite(str(folder / "turn_table.png"), reel_table_card(rows, tally.text(), SLIDE_SIZE, footnote))
     logger.info("Wrote %d slides to %s", len(rows) + 1, folder)
 
@@ -427,35 +427,11 @@ def _write_reel_with(backend: int, codec: str, turns: list[Turn], selected: list
                 writer.write(reel_caption(_fit(frame), label))
                 count += 1
             hold(reel_verdict_card(r, label, tally.text(), REEL_SIZE), VERDICT_SECONDS)
-            rows.append((label, r.status, short_banner(r), _short_detail(r)))
+            rows.append((label, r.status, short_banner(r), table_detail(r)))
         hold(reel_table_card(rows, tally.text(), REEL_SIZE, footnote), CLOSING_SECONDS)
     finally:
         writer.release()
     return count
-
-
-def _short_detail(r: TurnResult) -> str:
-    """A few plain words per turn for the closing table."""
-    if r.status == STATUS_NOT_JUDGED:
-        return "could not be judged"
-    if len(r.taken) >= 2:
-        return f"{len(r.taken)} sticks left their place"
-    taken = "" if not r.taken else (f"{r.taken[0].colour} taken, " if r.taken[0].colour != "unknown"
-                                    else "stick taken, ")
-    if not r.moved_sticks:
-        if r.status == "unclear":
-            return f"{taken}check: {'no independent reference' if 'reference' in r.reason else 'stick not measurable'}"
-        return f"{taken}nothing else moved"
-    largest = max(m.displacement_mm for m in r.moved_sticks)
-    if r.status == "fault":
-        return f"{taken}another stick moved {largest:.1f} mm"
-    if any(m.state == "weak" for m in r.moved_sticks):
-        why = "weak evidence"
-    elif "moved together" in r.reason:
-        why = "sticks moved together vs the mat"
-    else:
-        why = "alignment uncertain"
-    return f"{taken}maybe moved {largest:.1f} mm ({why})"
 
 
 def _fit(frame: np.ndarray) -> np.ndarray:

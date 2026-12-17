@@ -112,3 +112,37 @@ def test_a_check_card_names_the_value_without_adding_it() -> None:
     assert check.points == 0
     assert "a blue stick, worth 10" in summary_line(check)
     assert "colour unknown: points pending" in summary_line(_ok("unknown", None))
+
+
+def test_a_verdict_card_with_a_very_long_reason_keeps_its_text_boxes_apart() -> None:
+    from mikado.turn import MovedStick
+    from mikado.visualize import reel_verdict_card, short_reason, taken_line, verdict_card_layout
+
+    taken = TakenInfo((0.0, 0.0), (360.0, 0.0), 180.0, 3.0, 1, (True, True), colour="blue", points=10)
+    moved = MovedStick((0.0, 50.0), (300.0, 50.0), 150.0, 1.59, 0.014, 95.0, 150, (1.5, 1.6), 0.2, 1.4,
+                       "confirmed")
+    reason = "One stick was taken and another stick moved by 1.59 +- 0.014 mm" + ", and more words" * 40 + "."
+    result = TurnResult("fault", reason, taken=[taken], moved_sticks=[moved], checked_fraction=0.29)
+    for size in ((1280, 720), (1920, 1080)):
+        layout = verdict_card_layout(result, "Turn 10", "123 (+4 pending)", size)
+        w, h = size
+        boxes, texts = layout["boxes"], layout["texts"]
+        lines = [t["text"] for t in texts if t["name"].startswith("reason_")]
+        assert lines == [short_reason(result), taken_line(result)]
+        assert lines == ["Another stick moved 1.59 mm.", "Taken: blue stick, worth 10"]
+        inside = {"verdict": "banner", "turn": "banner", "checked": "banner", "reason_0": "reason",
+                  "reason_1": "reason", "score": "score"}
+        for t in texts:
+            x0, y0, x1, y1 = t["rect"]
+            assert 0 <= x0 and 0 <= y0 and x1 <= w and y1 <= h, t["name"]
+            b = boxes[inside[t["name"]]]
+            assert b[0] <= x0 and b[1] <= y0 and x1 <= b[2] and y1 <= b[3], t["name"]
+        rects = [t["rect"] for t in texts]
+        for i, a in enumerate(rects):
+            for b in rects[i + 1:]:
+                assert not (a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]), (a, b)
+        named = [boxes[n] for n in ("banner", "pictures", "reason", "score")]
+        for i, a in enumerate(named):
+            for b in named[i + 1:]:
+                assert not (a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]), (a, b)
+        assert reel_verdict_card(result, "Turn 10", "123 (+4 pending)", size).shape == (h, w, 3)
